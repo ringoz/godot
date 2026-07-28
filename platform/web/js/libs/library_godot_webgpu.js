@@ -38,12 +38,14 @@ const GodotWebGPU = {
 		addAtExit('_emwgpuOnCreateComputePipelineCompleted = _emwgpuOnCreateRenderPipelineCompleted = '
 			+ '_emwgpuOnMapAsyncCompleted = _emwgpuOnPopErrorScopeCompleted = _emwgpuOnWorkDoneCompleted = () => {};'
 			+ 'GodotWebGPU.exited = true;');
-		return 'GodotWebGPU.detectJSPI(); GodotWebGPU.patchViewUsage(); GodotWebGPU.wrapCallbacks();';
+		return 'GodotWebGPU.detectJSPI(); GodotWebGPU.patchViewUsage(); GodotWebGPU.wrapCallbacks(); '
+			+ 'Module["godotWebgpuWaitUnheld"] = () => GodotWebGPU.waitUnheld();';
 	},
 	$GodotWebGPU: {
 		jspi: false,
 		holds: 0, // The loop starts no frame while the GPU owes something to the last one.
 		heldFrame: null, // Starts with the last release: its animation frame came during a hold.
+		unheldWaiters: [],
 		running: false,
 		idlePending: false,
 		iterate: null,
@@ -57,7 +59,10 @@ const GodotWebGPU = {
 		// Runs before createWasm(), in threads too. Safari 26 has WebGPU but no JSPI: nothing suspends
 		// there, so imports stay as they are and exports only have to return a promise.
 		detectJSPI: function () {
-			this.jspi = 'Suspending' in WebAssembly && 'promising' in WebAssembly;
+			// Library builds drive frames from JavaScript that can call into the
+			// engine at any time (including while a GPU frame would be suspended).
+			// They use the non-JSPI path, like browsers without WebAssembly.promising.
+			this.jspi = !Module['godotLibraryMode'] && 'Suspending' in WebAssembly && 'promising' in WebAssembly;
 			if (!this.jspi) {
 				Asyncify.instrumentWasmImports = (imports) => imports;
 				Asyncify.makeAsyncFunction = this.promising;
@@ -170,6 +175,13 @@ const GodotWebGPU = {
 		},
 		nextSwizzle: null,
 		resume: null,
+
+		waitUnheld: function () {
+			if (this.holds === 0) {
+				return Promise.resolve();
+			}
+			return new Promise((resolve) => this.unheldWaiters.push(resolve));
+		},
 
 		hdrCanvas: null, // Null until godot_js_webgpu_has_hdr_canvas() ran.
 
@@ -355,9 +367,14 @@ const GodotWebGPU = {
 	godot_js_webgpu_release__sig: 'v',
 	godot_js_webgpu_release: function () {
 		GodotWebGPU.holds--;
-		if (GodotWebGPU.holds === 0 && GodotWebGPU.heldFrame) {
-			queueMicrotask(GodotWebGPU.heldFrame); // Not here, C++ is on the stack.
-			GodotWebGPU.heldFrame = null;
+		if (GodotWebGPU.holds === 0) {
+			if (GodotWebGPU.heldFrame) {
+				queueMicrotask(GodotWebGPU.heldFrame); // Not here, C++ is on the stack.
+				GodotWebGPU.heldFrame = null;
+			}
+			for (const resolve of GodotWebGPU.unheldWaiters.splice(0)) {
+				resolve();
+			}
 		}
 	},
 
