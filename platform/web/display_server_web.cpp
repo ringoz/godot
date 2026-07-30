@@ -41,6 +41,7 @@
 #include "core/object/callable_mp.h"
 #include "core/os/main_loop.h"
 #include "core/os/os.h"
+#include "main/main.h"
 #include "servers/display/native_menu.h"
 #include "servers/rendering/dummy/rasterizer_dummy.h"
 
@@ -1649,6 +1650,40 @@ float DisplayServerWeb::window_get_output_max_linear_value(DisplayServerEnums::W
 #endif
 
 void DisplayServerWeb::process_events() {
+#ifndef PROXY_TO_PTHREAD_ENABLED
+	static uint64_t target_ticks = 0;
+	uint64_t current_ticks = OS::get_singleton()->get_ticks_usec();
+	int max_fps = Engine::get_singleton()->get_max_fps();
+	static int last_max_fps = 0;
+	if (max_fps != last_max_fps) {
+		target_ticks = current_ticks;
+		last_max_fps = max_fps;
+	}
+	// Allow a quarter frame of requestAnimationFrame jitter, so a cap equal to
+	// the display rate does not skip every other frame.
+	uint64_t jitter = max_fps > 0 ? (uint64_t)(250000 / max_fps) : 0;
+#endif
+
+	bool force_draw = DisplayServerWeb::get_singleton()->check_size_force_redraw();
+	if (force_draw) {
+		Main::force_redraw();
+#ifndef PROXY_TO_PTHREAD_ENABLED
+	} else if (max_fps > 0 && current_ticks + jitter < target_ticks) {
+		return; // Skip frame.
+#endif
+	}
+
+#ifndef PROXY_TO_PTHREAD_ENABLED
+	if (max_fps > 0) {
+		// Keep the deadline for early frames inside the jitter window. Only subtract
+		// ordered timestamps, and rebase on resize so forced draws never build up delay.
+		if (force_draw || (current_ticks > target_ticks && current_ticks - target_ticks > 1000000)) {
+			target_ticks = current_ticks;
+		}
+		target_ticks += (uint64_t)(1000000 / max_fps);
+	}
+#endif
+
 	process_keys();
 	Input::get_singleton()->flush_buffered_events();
 
