@@ -68,6 +68,13 @@ if env["javascript_eval"]:
 if env["target"] == "editor":
     sys_env.AddJSLibraries(["js/libs/library_godot_editor_debugger.js"])
 
+# SConstruct strips the wasm name section (wasm-ld --strip-all) when debug_symbols
+# is off — `-s` on older engines, `-Wl,-s` since 4.8. Always emit a symbol map
+# instead: drop both spellings, add --emit-symbol-map (Emscripten strips the name
+# section itself once the map is written).
+sys_env["LINKFLAGS"] = [f for f in sys_env["LINKFLAGS"] if f not in ("-s", "-Wl,-s")]
+sys_env.Append(LINKFLAGS=["--emit-symbol-map"])
+
 for lib in sys_env["JS_LIBS"]:
     sys_env.Append(LINKFLAGS=["--js-library", lib.abspath])
 for js in sys_env["JS_PRE"]:
@@ -93,7 +100,7 @@ if len(env["EXPORTED_RUNTIME_METHODS"]):
 sys_env.Append(LINKFLAGS=["-sMODULARIZE=1", "-sEXPORT_NAME='Godot'"])
 
 build = []
-build_targets = ["#bin/godot${PROGSUFFIX}.js", "#bin/godot${PROGSUFFIX}.wasm"]
+build_targets = ["#bin/godot${PROGSUFFIX}.js", "#bin/godot${PROGSUFFIX}.wasm", "#bin/godot${PROGSUFFIX}.js.symbols"]
 if env["dlink_enabled"]:
     # Reset libraries. The main runtime will only link emscripten libraries, not godot ones.
     sys_env["LIBS"] = []
