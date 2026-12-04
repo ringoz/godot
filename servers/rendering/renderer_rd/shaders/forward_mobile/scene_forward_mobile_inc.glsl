@@ -181,6 +181,7 @@ uint option_to_count(uint option, uint bound) {
 			return 1;
 		case SHADER_COUNT_MULTIPLE:
 			return bound;
+		default: return bound; // WGSL requires a return on every path.
 	}
 }
 

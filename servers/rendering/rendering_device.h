@@ -160,6 +160,9 @@ private:
 		STAGING_REQUIRED_ACTION_STALL_PREVIOUS,
 	};
 
+	// frame_used of a download block whose data a deferred download still needs.
+	static constexpr uint64_t STAGING_BLOCK_HELD = UINT64_MAX;
+
 	struct StagingBufferBlock {
 		RDD::BufferID driver_id;
 		uint64_t frame_used = 0;
@@ -269,12 +272,13 @@ public:
 	 * @return				Status result of the operation.
 	 */
 	Error buffer_update(RID p_buffer, uint32_t p_offset, uint32_t p_size, const void *p_data, bool p_skip_check = false);
+	bool force_omni_dual_paraboloid_shadows();
 	Error buffer_clear(RID p_buffer, uint32_t p_offset, uint32_t p_size);
 	Vector<uint8_t> buffer_get_data(RID p_buffer, uint32_t p_offset = 0, uint32_t p_size = 0); // This causes stall, only use to retrieve large buffers for saving.
 	Error buffer_get_data_async(RID p_buffer, const Callable &p_callback, uint32_t p_offset = 0, uint32_t p_size = 0);
 	uint64_t buffer_get_device_address(RID p_buffer);
 	uint8_t *buffer_persistent_map_advance(RID p_buffer);
-	void buffer_flush(RID p_buffer);
+	void buffer_flush(RID p_buffer, uint32_t p_used_size = UINT32_MAX);
 
 private:
 	/******************/
@@ -419,6 +423,7 @@ public:
 	uint32_t _texture_layer_count(Texture *p_texture) const;
 	uint32_t _texture_alignment(Texture *p_texture) const;
 	Error _texture_initialize(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, RDD::TextureLayout p_dst_layout, bool p_immediate_flush);
+	Error _texture_initialize_layered(RID p_texture, const Vector<Vector<uint8_t>> &p_layers, RDD::TextureLayout p_dst_layout, bool p_immediate_flush);
 	void _texture_check_shared_fallback(Texture *p_texture);
 	void _texture_update_shared_fallback(RID p_texture_rid, Texture *p_texture, bool p_for_writing);
 	void _texture_free_shared_fallback(Texture *p_texture);
@@ -439,6 +444,8 @@ public:
 		uint32_t depth = 0;
 		uint32_t mipmaps = 0;
 		RDD::DataFormat format = RDD::DATA_FORMAT_MAX;
+		uint32_t gpu_pixel_size = 0; // Non-zero when driver promotes format (e.g. R8→R32Float).
+		RDD::TextureID driver_texture_id = {}; // For readback conversion.
 	};
 
 public:
@@ -1283,6 +1290,7 @@ private:
 public:
 	RID render_pipeline_create(RID p_shader, FramebufferFormatID p_framebuffer_format, VertexFormatID p_vertex_format, RenderPrimitive p_render_primitive, const PipelineRasterizationState &p_rasterization_state, const PipelineMultisampleState &p_multisample_state, const PipelineDepthStencilState &p_depth_stencil_state, const PipelineColorBlendState &p_blend_state, BitField<PipelineDynamicStateFlags> p_dynamic_state_flags = 0, uint32_t p_for_render_pass = 0, const Vector<PipelineSpecializationConstant> &p_specialization_constants = Vector<PipelineSpecializationConstant>());
 	bool render_pipeline_is_valid(RID p_pipeline);
+	bool render_pipeline_is_ready(RID p_pipeline);
 
 	RID compute_pipeline_create(RID p_shader, const Vector<PipelineSpecializationConstant> &p_specialization_constants = Vector<PipelineSpecializationConstant>());
 	bool compute_pipeline_is_valid(RID p_pipeline);
@@ -1799,7 +1807,26 @@ private:
 	// nature of the GPU. They will get deleted
 	// when the frame is cycled.
 
-	struct Frame {
+	// Pending asynchronous data transfers of one frame.
+	struct DownloadBatch {
+		// Pending asynchronous data transfer for buffers.
+		LocalVector<RDD::BufferID> download_buffer_staging_buffers;
+		LocalVector<RDD::BufferCopyRegion> download_buffer_copy_regions;
+		LocalVector<BufferGetDataRequest> download_buffer_get_data_requests;
+
+		// Pending asynchronous data transfer for textures.
+		LocalVector<RDD::BufferID> download_texture_staging_buffers;
+		LocalVector<RDD::BufferTextureCopyRegion> download_buffer_texture_copy_regions;
+		LocalVector<uint32_t> download_texture_mipmap_offsets;
+		LocalVector<TextureGetDataRequest> download_texture_get_data_requests;
+	};
+
+	// Batches whose staging buffers the driver has not mapped yet even though
+	// the frame's fence was waited on (WebGPU maps asynchronously and cannot
+	// block). Kept in order and flushed once the data arrives.
+	LocalVector<DownloadBatch> deferred_downloads;
+
+	struct Frame : DownloadBatch {
 		// List in usage order, from last to free to first to free.
 		List<Buffer> buffers_to_dispose_of;
 		List<Texture> textures_to_dispose_of;
@@ -1811,17 +1838,6 @@ private:
 		List<ComputePipeline> compute_pipelines_to_dispose_of;
 		List<AccelerationStructure> acceleration_structures_to_dispose_of;
 		List<RaytracingPipeline> raytracing_pipelines_to_dispose_of;
-
-		// Pending asynchronous data transfer for buffers.
-		LocalVector<RDD::BufferID> download_buffer_staging_buffers;
-		LocalVector<RDD::BufferCopyRegion> download_buffer_copy_regions;
-		LocalVector<BufferGetDataRequest> download_buffer_get_data_requests;
-
-		// Pending asynchronous data transfer for textures.
-		LocalVector<RDD::BufferID> download_texture_staging_buffers;
-		LocalVector<RDD::BufferTextureCopyRegion> download_buffer_texture_copy_regions;
-		LocalVector<uint32_t> download_texture_mipmap_offsets;
-		LocalVector<TextureGetDataRequest> download_texture_get_data_requests;
 
 		// The command pool used by the command buffer.
 		RDD::CommandPoolID command_pool;
@@ -1900,6 +1916,9 @@ public:
 	void _end_frame();
 	void _execute_frame(bool p_present);
 	void _stall_for_frame(uint32_t p_frame);
+	bool _download_batch_ready(const DownloadBatch &p_batch);
+	void _download_batch_hold_blocks(const DownloadBatch &p_batch, bool p_hold);
+	void _download_batch_flush(DownloadBatch &p_batch);
 	void _stall_for_previous_frames();
 	void _flush_and_stall_for_all_frames(bool p_begin_frame = true);
 

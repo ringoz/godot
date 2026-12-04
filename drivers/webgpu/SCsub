@@ -1,0 +1,58 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+Import("env")
+
+env_webgpu = env.Clone()
+
+# =============================================================================
+# Thirdparty: SPIRV-Cross with the WGSL backend (Ludicon fork, vendored in
+# thirdparty/spirv-cross). Needs exceptions: it reports errors by throwing, and
+# Godot builds with -fno-exceptions (same as the Metal driver's copy).
+# =============================================================================
+
+thirdparty_dir = "#thirdparty/spirv-cross/"
+thirdparty_sources = [
+    "spirv_cfg.cpp",
+    "spirv_cross.cpp",
+    "spirv_cross_parsed_ir.cpp",
+    "spirv_glsl.cpp",
+    "spirv_parser.cpp",
+    "spirv_wgsl.cpp",
+]
+thirdparty_sources = [thirdparty_dir + f for f in thirdparty_sources]
+
+env_spirv_cross = env_webgpu.Clone()
+env_spirv_cross.disable_warnings()
+if "-fno-exceptions" in env_spirv_cross["CXXFLAGS"]:
+    env_spirv_cross["CXXFLAGS"].remove("-fno-exceptions")
+# Emscripten maps -fexceptions to the JS-based EH runtime, which conflicts
+# with Godot's -sSUPPORT_LONGJMP=wasm (SJLJ). Use the native Wasm EH proposal.
+env_spirv_cross.Append(CXXFLAGS=["-fwasm-exceptions"])
+env_spirv_cross.Prepend(
+    CPPPATH=[
+        thirdparty_dir,
+        thirdparty_dir + "include",
+        thirdparty_dir + "include/spirv/unified1",
+    ]
+)
+
+thirdparty_obj = []
+env_spirv_cross.add_source_files(thirdparty_obj, thirdparty_sources)
+# The wrapper catches SPIRV-Cross' exceptions, so it lives in this env too.
+env_spirv_cross.add_source_files(thirdparty_obj, "spirv_cross_wrapper.cpp")
+env.drivers_sources += thirdparty_obj
+
+# =============================================================================
+# Driver sources
+# =============================================================================
+
+env_webgpu.Prepend(CPPPATH=[thirdparty_dir, thirdparty_dir + "include"])
+
+driver_obj = []
+driver_sources = [f for f in Glob("*.cpp") if "spirv_cross_wrapper" not in str(f)]
+env_webgpu.add_source_files(driver_obj, driver_sources)
+env.drivers_sources += driver_obj
+
+# Needed to force rebuilding the driver when the thirdparty library is updated.
+env.Depends(driver_obj, thirdparty_obj)

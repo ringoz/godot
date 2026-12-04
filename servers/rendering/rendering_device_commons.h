@@ -1057,6 +1057,10 @@ public:
 		bool dont_print_on_render_pipeline_creation_failure = false;
 		bool disable_ubershaders = false;
 		bool avoid_store_op_dont_care_in_draw_list_with_no_bound_pipeline = false;
+		// Shaders and pipelines can only be created on the thread that owns
+		// the device, so their creation tasks run there instead of in
+		// WorkerThreadPool.
+		bool create_on_calling_thread = false;
 	};
 
 	////////////////////////////////////////////

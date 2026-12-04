@@ -206,10 +206,10 @@ static BufferPackingStandard packing_to_substruct_packing(BufferPackingStandard 
 
 void CompilerGLSL::init()
 {
-	if (ir.source.known)
+	if (!ir.sources.empty() && ir.sources.front().known)
 	{
-		options.es = ir.source.es;
-		options.version = ir.source.version;
+		options.es = ir.sources.front().es;
+		options.version = ir.sources.front().version;
 	}
 
 	// Query the locale to see what the decimal point is.
@@ -368,6 +368,7 @@ void CompilerGLSL::reset(uint32_t iteration_count)
 	expression_usage_counts.clear();
 	forwarded_temporaries.clear();
 	suppressed_usage_tracking.clear();
+	buffer_pointer_variables.clear();
 
 	// Ensure that we declare phi-variable copies even if the original declaration isn't deferred
 	flushed_phi_variables.clear();
@@ -382,6 +383,7 @@ void CompilerGLSL::reset(uint32_t iteration_count)
 	});
 
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) { var.dependees.clear(); });
+	ir.for_each_typed_id<SPIRBlock>([&](uint32_t, SPIRBlock &block) { block.rearm_dominated_variables.clear(); });
 
 	ir.reset_all_of_type<SPIRExpression>();
 	ir.reset_all_of_type<SPIRAccessChain>();
@@ -610,7 +612,7 @@ void CompilerGLSL::find_static_extensions()
 	{
 		switch (cap)
 		{
-		case CapabilityShaderNonUniformEXT:
+		case CapabilityShaderNonUniform:
 			if (!options.vulkan_semantics)
 				require_extension_internal("GL_NV_gpu_shader5");
 			else
@@ -688,6 +690,28 @@ void CompilerGLSL::find_static_extensions()
 			require_extension_internal("GL_ARM_tensors");
 			break;
 
+		case CapabilityDescriptorHeapEXT:
+			if (!options.vulkan_semantics)
+				SPIRV_CROSS_THROW("DescriptorHeapEXT requires Vulkan semantics.");
+			require_extension_internal("GL_EXT_descriptor_heap");
+			require_extension_internal("GL_EXT_nonuniform_qualifier");
+			// We lose information about writeonly/readonly in SPIR-V. Just pre-empt this to avoid complicating code later.
+			require_extension_internal("GL_EXT_shader_image_load_formatted");
+			break;
+
+		case CapabilityLongVectorEXT:
+			if (!options.vulkan_semantics)
+				SPIRV_CROSS_THROW("Long vector requires Vulkan semantics.");
+			require_extension_internal("GL_EXT_long_vector");
+			long_vector_enabled = true;
+			break;
+
+		case CapabilityAbortKHR:
+			if (!options.vulkan_semantics)
+				SPIRV_CROSS_THROW("Abort requires Vulkan semantics.");
+			require_extension_internal("GL_EXT_abort");
+			break;
+
 		default:
 			break;
 		}
@@ -706,6 +730,15 @@ void CompilerGLSL::find_static_extensions()
 	    (execution.flags.get(ExecutionModeRequireFullQuadsKHR) && get_execution_model() == ExecutionModelFragment))
 	{
 		require_extension_internal("GL_EXT_shader_quad_control");
+	}
+
+	if (execution.flags.get(ExecutionModeDepthGreater) ||
+		execution.flags.get(ExecutionModeDepthLess))
+	{
+		if (!options.es)
+			require_extension_internal("GL_ARB_conservative_depth");
+		else if (options.version >= 300)
+			require_extension_internal("GL_EXT_conservative_depth");
 	}
 
 	// KHR one is likely to get promoted at some point, so if we don't see an explicit SPIR-V extension, assume KHR.
@@ -738,6 +771,46 @@ void CompilerGLSL::ray_tracing_khr_fixup_locations()
 			return;
 		set_decoration(var.self, DecorationLocation, location++);
 	});
+}
+
+std::string CompilerGLSL::integer_dot_product_entry_point(const IntegerDotProduct &idot)
+{
+	std::string expr = "spv";
+
+	switch (idot.op)
+	{
+	case OpSDot: expr += "SDot"; break;
+	case OpUDot: expr += "UDot"; break;
+	case OpSUDot: expr += "SUDot"; break;
+	case OpSDotAccSat: expr += "SDotAccSat"; break;
+	case OpUDotAccSat: expr += "UDotAccSat"; break;
+	case OpSUDotAccSat: expr += "SUDotAccSat"; break;
+	default: SPIRV_CROSS_THROW("Invalid integer dot product opcode.");
+	}
+
+	expr += "_" + type_to_glsl(get<SPIRType>(idot.result_type));
+	for (auto &arg : idot.argument_type)
+		expr += "_" + type_to_glsl(get<SPIRType>(arg));
+
+	return expr;
+}
+
+void CompilerGLSL::add_integer_dot_product_polyfill(const IntegerDotProduct &idot)
+{
+	for (auto &impl : integer_dot_products_polyfills)
+	{
+		if (impl.result_type == idot.result_type &&
+		    impl.argument_type[0] == idot.argument_type[0] &&
+		    impl.argument_type[1] == idot.argument_type[1] &&
+		    impl.op == idot.op)
+		{
+			return;
+		}
+	}
+
+	require_extension_internal("GL_EXT_spirv_intrinsics");
+	integer_dot_products_polyfills.push_back(idot);
+	force_recompile();
 }
 
 string CompilerGLSL::compile()
@@ -776,11 +849,24 @@ string CompilerGLSL::compile()
 	analyze_interlocked_resource_usage();
 	if (!inout_color_attachments.empty())
 		emit_inout_fragment_outputs_copy_to_subpass_inputs();
+	if (has_extension("GL_EXT_abort"))
+		analyze_shader_abort_usage();
 
 	// Shaders might cast unrelated data to pointers of non-block types.
 	// Find all such instances and make sure we can cast the pointers to a synthesized block type.
 	if (ir.addressing_model == AddressingModelPhysicalStorageBuffer64)
 		analyze_non_block_pointer_types();
+
+	if (std::find(ir.declared_capabilities.begin(), ir.declared_capabilities.end(),
+	              CapabilityDescriptorHeapEXT) != ir.declared_capabilities.end())
+	{
+		// Need to figure out all the aliased types that view the heap.
+		// In GLSL, each unique type must be declared with layout(descriptor_heap) type-decl spvSomeIdentResourceHeap[];
+		// During untyped access chain traversal, we prefix the name to match the aliases.
+		// HLSL has more direct native support and will not need these, but we still need to call this function
+		// to verify that descriptor strides make sense.
+		analyze_descriptor_heap_types();
+	}
 
 	uint32_t pass_count = 0;
 	do
@@ -797,17 +883,30 @@ string CompilerGLSL::compile()
 			emit_polyfills(required_polyfills, false);
 		if ((options.es || options.vulkan_semantics) && required_polyfills_relaxed != 0)
 			emit_polyfills(required_polyfills_relaxed, true);
+		emit_polyfills_integer_dot_product();
 
-		emit_function(get<SPIRFunction>(ir.default_entry_point), Bitset());
+		if (ir.is_library_module)
+		{
+			// Emit each exported function as a normal free function.
+			// emit_function recursively emits callees, so internal helpers
+			// are picked up too.
+			for (auto export_id : ir.library_exported_functions)
+				emit_function(get<SPIRFunction>(export_id), Bitset());
+		}
+		else
+			emit_function(get<SPIRFunction>(ir.default_entry_point), Bitset());
 
 		pass_count++;
 	} while (is_forcing_recompilation());
 
 	// Implement the interlocked wrapper function at the end.
 	// The body was implemented in lieu of main().
-	if (interlocked_is_complex)
+	if (interlocked_is_complex && !ir.is_library_module)
 	{
-		statement("void main()");
+		if (options.use_entry_point_name)
+			statement("void ", get_entry_point().name, "()");
+		else
+			statement("void main()");
 		begin_scope();
 		statement("// Interlocks were used in a way not compatible with GLSL, this is very slow.");
 		statement("SPIRV_Cross_beginInvocationInterlock();");
@@ -816,8 +915,10 @@ string CompilerGLSL::compile()
 		end_scope();
 	}
 
-	// Entry point in GLSL is always main().
-	get_entry_point().name = "main";
+	// Entry point in GLSL is always main(). Skip the rename for library
+	// modules; their exports keep their declared names.
+	if (!options.use_entry_point_name && !ir.is_library_module)
+		get_entry_point().name = "main";
 
 	return buffer.str();
 }
@@ -889,6 +990,16 @@ void CompilerGLSL::request_subgroup_feature(ShaderSubgroupSupportHelper::Feature
 void CompilerGLSL::emit_header()
 {
 	auto &execution = get_entry_point();
+
+	// Library modules have no entry point. The emitted GLSL is meant to be #include'd or appended
+	// rather than compiled standalone, so the version and extension directives that follow are
+	// wrapped in `#ifdef SPIRV_CROSS_LIBRARY_HEADER ... #endif`. By default they are skipped (the
+	// consuming translation unit provides its own preamble); a caller that wants to compile the
+	// library standalone defines SPIRV_CROSS_LIBRARY_HEADER to opt in. The stage-specific layout
+	// block at the end of this function is skipped entirely in library mode.
+	if (ir.is_library_module)
+		statement("#ifdef SPIRV_CROSS_LIBRARY_HEADER");
+
 	statement("#version ", options.version, options.es && options.version > 100 ? " es" : "");
 
 	if (!options.es && options.version < 420)
@@ -1052,6 +1163,17 @@ void CompilerGLSL::emit_header()
 			statement("#define SPIRV_Cross_endInvocationInterlock()");
 			statement("#endif");
 		}
+		else if (ext == "GL_EXT_function_control_attributes")
+		{
+			statement("#if defined(GL_EXT_function_control_attributes)");
+			statement("#extension GL_EXT_function_control_attributes : require");
+			statement("#define SPIRV_CROSS_INLINE [[inline]]");
+			statement("#define SPIRV_CROSS_NOINLINE [[noinline]]");
+			statement("#else");
+			statement("#define SPIRV_CROSS_INLINE");
+			statement("#define SPIRV_CROSS_NOINLINE");
+			statement("#endif");
+		}
 		else
 			statement("#extension ", ext, " : require");
 	}
@@ -1097,6 +1219,13 @@ void CompilerGLSL::emit_header()
 
 	for (auto &header : header_lines)
 		statement(header);
+
+	if (ir.is_library_module)
+	{
+		statement("#endif");
+		statement("");
+		return;
+	}
 
 	SmallVector<string> inputs;
 	SmallVector<string> outputs;
@@ -1265,10 +1394,14 @@ void CompilerGLSL::emit_header()
 			statement("#endif");
 		}
 
-		if (!options.es && execution.flags.get(ExecutionModeDepthGreater))
-			statement("layout(depth_greater) out float gl_FragDepth;");
-		else if (!options.es && execution.flags.get(ExecutionModeDepthLess))
-			statement("layout(depth_less) out float gl_FragDepth;");
+		if (!options.es || options.version >= 300)
+		{
+			const char *prec = options.es ? "highp " : "";
+			if (execution.flags.get(ExecutionModeDepthGreater))
+				statement("layout(depth_greater) out ", prec, "float gl_FragDepth;");
+			else if (execution.flags.get(ExecutionModeDepthLess))
+				statement("layout(depth_less) out ", prec, "float gl_FragDepth;");
+		}
 
 		if (execution.flags.get(ExecutionModeRequireFullQuadsKHR))
 			statement("layout(full_quads) in;");
@@ -1334,9 +1467,6 @@ void CompilerGLSL::emit_struct(SPIRType &type)
 		statement("int empty_struct_member;");
 		emitted = true;
 	}
-
-	if (has_extended_decoration(type.self, SPIRVCrossDecorationPaddingTarget))
-		emit_struct_padding_target(type);
 
 	end_scope_decl();
 
@@ -1653,7 +1783,7 @@ uint32_t CompilerGLSL::type_to_packed_alignment(const SPIRType &type, const Bits
 		uint32_t alignment = 1;
 		for (uint32_t i = 0; i < type.member_types.size(); i++)
 		{
-			auto member_flags = ir.meta[type.self].members[i].decoration_flags;
+			auto member_flags = ir.get_member_decoration_bitset(type.self, i);
 			alignment =
 			    max(alignment, type_to_packed_alignment(get<SPIRType>(type.member_types[i]), member_flags, packing));
 		}
@@ -1685,6 +1815,10 @@ uint32_t CompilerGLSL::type_to_packed_alignment(const SPIRType &type, const Bits
 		// Rule 2
 		if ((type.vecsize == 2 || type.vecsize == 4) && type.columns == 1)
 			return type.vecsize * base_alignment;
+
+		// Special long-vector rule.
+		if (type.vecsize > 4)
+			return 4 * base_alignment;
 
 		// Rule 3
 		if (type.vecsize == 3 && type.columns == 1)
@@ -1755,10 +1889,32 @@ uint32_t CompilerGLSL::type_to_packed_size(const SPIRType &type, const Bitset &f
 	{
 		uint32_t packed_size = to_array_size_literal(type) * type_to_packed_array_stride(type, flags, packing);
 
-		// For arrays of vectors and matrices in HLSL, the last element has a size which depends on its vector size,
-		// so that it is possible to pack other vectors into the last element.
-		if (packing_is_hlsl(packing) && type.basetype != SPIRType::Struct)
-			packed_size -= (4 - type.vecsize) * (type.width / 8);
+		if (packing_is_hlsl(packing))
+		{
+			// For arrays of vectors and matrices in HLSL, the last element has a size which depends on its vector size,
+			// so that it is possible to pack other vectors into the last element.
+			if (type.basetype != SPIRType::Struct)
+			{
+				if (flags.get(DecorationRowMajor) && type.columns > 1)
+					packed_size -= (4 - type.columns) * (type.width / 8);
+				else
+					packed_size -= (4 - type.vecsize) * (type.width / 8);
+			}
+			else
+			{
+				const auto *base_type = &type;
+				while (is_array(*base_type))
+				{
+					auto &new_type = get<SPIRType>(base_type->parent_type);
+					if (!is_array(new_type))
+						break;
+					base_type = &new_type;
+				}
+
+				packed_size -= type_to_packed_array_stride(*base_type, flags, packing);
+				packed_size += type_to_packed_size(get<SPIRType>(base_type->parent_type), flags, packing);
+			}
+		}
 
 		return packed_size;
 	}
@@ -1771,21 +1927,33 @@ uint32_t CompilerGLSL::type_to_packed_size(const SPIRType &type, const Bitset &f
 
 		for (uint32_t i = 0; i < type.member_types.size(); i++)
 		{
-			auto member_flags = ir.meta[type.self].members[i].decoration_flags;
+			auto member_flags = ir.get_member_decoration_bitset(type.self, i);
 			auto &member_type = get<SPIRType>(type.member_types[i]);
 
 			uint32_t packed_alignment = type_to_packed_alignment(member_type, member_flags, packing);
 			uint32_t alignment = max(packed_alignment, pad_alignment);
 
-			// The next member following a struct member is aligned to the base alignment of the struct that came before.
-			// GL 4.5 spec, 7.6.2.2.
-			if (member_type.basetype == SPIRType::Struct)
-				pad_alignment = packed_alignment;
+			uint32_t element_size = type_to_packed_size(member_type, member_flags, packing);
+			pad_alignment = 1;
+
+			if (packing_is_hlsl(packing))
+			{
+				// HLSL is primarily a "cannot-straddle-vec4" language.
+				uint32_t begin_word = size / 16;
+				uint32_t end_word = (size + element_size - 1) / 16;
+				if (begin_word != end_word)
+					alignment = max<uint32_t>(alignment, 16u);
+			}
 			else
-				pad_alignment = 1;
+			{
+				// The next member following a struct member is aligned to the base alignment of the struct that came before.
+				// GL 4.5 spec, 7.6.2.2.
+				if (member_type.basetype == SPIRType::Struct)
+					pad_alignment = packed_alignment;
+			}
 
 			size = (size + alignment - 1) & ~(alignment - 1);
-			size += type_to_packed_size(member_type, member_flags, packing);
+			size += element_size;
 		}
 	}
 	else
@@ -1803,9 +1971,7 @@ uint32_t CompilerGLSL::type_to_packed_size(const SPIRType &type, const Bitset &f
 
 			if (flags.get(DecorationColMajor) && type.columns > 1)
 			{
-				if (packing_is_vec4_padded(packing))
-					size = type.columns * 4 * base_alignment;
-				else if (type.vecsize == 3)
+				if (packing_is_vec4_padded(packing) || type.vecsize == 3)
 					size = type.columns * 4 * base_alignment;
 				else
 					size = type.columns * type.vecsize * base_alignment;
@@ -1813,9 +1979,7 @@ uint32_t CompilerGLSL::type_to_packed_size(const SPIRType &type, const Bitset &f
 
 			if (flags.get(DecorationRowMajor) && type.vecsize > 1)
 			{
-				if (packing_is_vec4_padded(packing))
-					size = type.vecsize * 4 * base_alignment;
-				else if (type.columns == 3)
+				if (packing_is_vec4_padded(packing) || type.columns == 3)
 					size = type.vecsize * 4 * base_alignment;
 				else
 					size = type.vecsize * type.columns * base_alignment;
@@ -1824,7 +1988,12 @@ uint32_t CompilerGLSL::type_to_packed_size(const SPIRType &type, const Bitset &f
 			// For matrices in HLSL, the last element has a size which depends on its vector size,
 			// so that it is possible to pack other vectors into the last element.
 			if (packing_is_hlsl(packing) && type.columns > 1)
-				size -= (4 - type.vecsize) * (type.width / 8);
+			{
+				if (flags.get(DecorationRowMajor))
+					size -= (4 - type.columns) * (type.width / 8);
+				else
+					size -= (4 - type.vecsize) * (type.width / 8);
+			}
 		}
 	}
 
@@ -1858,8 +2027,7 @@ bool CompilerGLSL::buffer_is_packing_standard(const SPIRType &type, BufferPackin
 	{
 		auto &memb_type = get<SPIRType>(type.member_types[i]);
 
-		auto *type_meta = ir.find_meta(type.self);
-		auto member_flags = type_meta ? type_meta->members[i].decoration_flags : Bitset{};
+		auto member_flags = ir.get_member_decoration_bitset(type.self, i);
 
 		// Verify alignment rules.
 		uint32_t packed_alignment = type_to_packed_alignment(memb_type, member_flags, packing);
@@ -1915,7 +2083,7 @@ bool CompilerGLSL::buffer_is_packing_standard(const SPIRType &type, BufferPackin
 
 		// The next member following a struct member is aligned to the base alignment of the struct that came before.
 		// GL 4.5 spec, 7.6.2.2.
-		if (memb_type.basetype == SPIRType::Struct && !memb_type.pointer)
+		if (!packing_is_hlsl(packing) && memb_type.basetype == SPIRType::Struct && !memb_type.pointer)
 			pad_alignment = packed_alignment;
 		else
 			pad_alignment = 1;
@@ -1943,13 +2111,16 @@ bool CompilerGLSL::buffer_is_packing_standard(const SPIRType &type, BufferPackin
 			}
 
 			// Verify array stride rules.
-			if (is_array(memb_type) &&
-			    type_to_packed_array_stride(memb_type, member_flags, packing) !=
-			    type_struct_member_array_stride(type, i))
+			if (is_array(memb_type))
 			{
-				if (failed_validation_index)
-					*failed_validation_index = i;
-				return false;
+				auto packed_array_stride = type_to_packed_array_stride(memb_type, member_flags, packing);
+				auto member_array_stride = type_struct_member_array_stride(type, i);
+				if (packed_array_stride != member_array_stride)
+				{
+					if (failed_validation_index)
+						*failed_validation_index = i;
+					return false;
+				}
 			}
 
 			// Verify that sub-structs also follow packing rules.
@@ -2205,6 +2376,7 @@ string CompilerGLSL::layout_for_variable(const SPIRVariable &var)
 	                  (var.storage == StorageClassUniform && typeflags.get(DecorationBufferBlock));
 	bool emulated_ubo = var.storage == StorageClassPushConstant && options.emit_push_constant_as_uniform_buffer;
 	bool ubo_block = var.storage == StorageClassUniform && typeflags.get(DecorationBlock);
+	bool shared_block = var.storage == StorageClassWorkgroup && typeflags.get(DecorationBlock);
 
 	// GL 3.0/GLSL 1.30 is not considered legacy, but it doesn't have UBOs ...
 	bool can_use_buffer_blocks = (options.es && options.version >= 300) || (!options.es && options.version >= 140);
@@ -2238,7 +2410,7 @@ string CompilerGLSL::layout_for_variable(const SPIRVariable &var)
 	{
 		attr.push_back(buffer_to_packing_standard(type, false, true));
 	}
-	else if (can_use_buffer_blocks && (push_constant_block || ssbo_block))
+	else if (can_use_buffer_blocks && (push_constant_block || ssbo_block || shared_block))
 	{
 		attr.push_back(buffer_to_packing_standard(type, true, true));
 	}
@@ -2340,7 +2512,7 @@ void CompilerGLSL::emit_push_constant_block(const SPIRVariable &var)
 	else if (options.vulkan_semantics)
 		emit_push_constant_block_vulkan(var);
 	else if (options.emit_push_constant_as_uniform_buffer)
-		emit_buffer_block_native(var);
+		emit_buffer_block_native(&var, nullptr);
 	else
 		emit_push_constant_block_glsl(var);
 }
@@ -2389,7 +2561,7 @@ void CompilerGLSL::emit_buffer_block(const SPIRVariable &var)
 	         (ubo_block && options.emit_uniform_buffer_as_plain_uniforms))
 		emit_buffer_block_legacy(var);
 	else
-		emit_buffer_block_native(var);
+		emit_buffer_block_native(&var, nullptr);
 }
 
 void CompilerGLSL::emit_buffer_block_legacy(const SPIRVariable &var)
@@ -2535,30 +2707,105 @@ void CompilerGLSL::emit_buffer_reference_block(uint32_t type_id, bool forward_de
 	}
 }
 
-void CompilerGLSL::emit_buffer_block_native(const SPIRVariable &var)
+std::string CompilerGLSL::heap_meta_to_prefix(const DescriptorHeapMeta &meta)
 {
-	auto &type = get<SPIRType>(var.basetype);
+	std::string prefix;
 
-	Bitset flags = ir.get_buffer_block_flags(var);
-	bool ssbo = var.storage == StorageClassStorageBuffer || var.storage == StorageClassShaderRecordBufferKHR ||
-	            ir.meta[type.self].decoration.decoration_flags.get(DecorationBufferBlock);
+	if (meta.nonreadable)
+		prefix += "NoRead";
+	if (meta.nonwritable)
+		prefix += "NoWrite";
+	if (meta.coherent)
+		prefix += "Coherent";
+	if (meta.is_volatile)
+		prefix += "Volatile";
+	if (meta.is_restrict)
+		prefix += "Restrict";
+
+	return prefix;
+}
+
+std::string CompilerGLSL::to_buffer_pointer_name_prefix(uint32_t ptr_id) const
+{
+	auto itr = std::find_if(descriptor_heap_types.begin(), descriptor_heap_types.end(),
+		[&](const DescriptorHeapMeta &meta) { return meta.buffer_pointer_id == ptr_id; });
+
+	assert(itr != descriptor_heap_types.end());
+
+	auto name = to_name(itr->data_type);
+
+	// The same block type can be instantiated with different read-write decorations.
+	name += heap_meta_to_prefix(*itr);
+
+	// Disambiguate since we can create multiple buffer pointers with same types.
+	name += to_name(itr->buffer_pointer_id);
+
+	return join("spv", name);
+}
+
+void CompilerGLSL::emit_buffer_block_native(const SPIRVariable *var, const DescriptorHeapMeta *heap_meta)
+{
+	assert(var || heap_meta);
+
+	SPIRType *type;
+	if (var)
+		type = &get<SPIRType>(var->basetype);
+	else
+		type = &get<SPIRType>(heap_meta->data_type);
+
+	Bitset flags = var ? ir.get_buffer_block_flags(*var) : ir.get_buffer_block_type_flags(*type);
+	auto storage = var ? var->storage : heap_meta->storage;
+
+	if (heap_meta)
+	{
+		if (heap_meta->nonreadable)
+			flags.set(DecorationNonReadable);
+		if (heap_meta->nonwritable)
+			flags.set(DecorationNonWritable);
+		if (heap_meta->coherent)
+			flags.set(DecorationCoherent);
+		if (heap_meta->is_volatile)
+			flags.set(DecorationVolatile);
+		if (heap_meta->is_restrict)
+			flags.set(DecorationRestrict);
+	}
+
+	bool ssbo = storage == StorageClassStorageBuffer || storage == StorageClassShaderRecordBufferKHR ||
+	            has_decoration(type->self, DecorationBufferBlock);
+
+	if (ssbo && !options.es && options.version < 430)
+		require_extension_internal("GL_ARB_shader_storage_buffer_object");
+
+	bool shared = storage == StorageClassWorkgroup;
+	if (shared)
+		require_extension_internal("GL_EXT_shared_memory_block");
+
 	bool is_restrict = ssbo && flags.get(DecorationRestrict);
 	bool is_writeonly = ssbo && flags.get(DecorationNonReadable);
 	bool is_readonly = ssbo && flags.get(DecorationNonWritable);
 	bool is_coherent = ssbo && flags.get(DecorationCoherent);
 
 	// Block names should never alias, but from HLSL input they kind of can because block types are reused for UAVs ...
-	auto buffer_name = to_name(type.self, false);
+	auto buffer_name = to_name(type->self, false);
 
-	auto &block_namespace = ssbo ? block_ssbo_names : block_ubo_names;
+	if (heap_meta)
+	{
+		// The same block type can be instantiated with different read-write decorations.
+		buffer_name += heap_meta_to_prefix(*heap_meta);
+	}
+
+	auto &block_namespace = ssbo ? block_ssbo_names : (shared ? block_shared_mem_names : block_ubo_names);
 
 	// Shaders never use the block by interface name, so we don't
 	// have to track this other than updating name caches.
 	// If we have a collision for any reason, just fallback immediately.
-	if (ir.meta[type.self].decoration.alias.empty() || block_namespace.find(buffer_name) != end(block_namespace) ||
-	    resource_names.find(buffer_name) != end(resource_names))
+	if (var)
 	{
-		buffer_name = get_block_fallback_name(var.self);
+		if (ir.meta[type->self].decoration.alias.empty() || block_namespace.find(buffer_name) != end(block_namespace) ||
+			resource_names.find(buffer_name) != end(resource_names))
+		{
+			buffer_name = get_block_fallback_name(var->self);
+		}
 	}
 
 	// Make sure we get something unique for both global name scope and block name scope.
@@ -2569,40 +2816,67 @@ void CompilerGLSL::emit_buffer_block_native(const SPIRVariable &var)
 	// This cannot conflict with anything else, so we're safe now.
 	// We cannot reuse this fallback name in neither global scope (blocked by block_names) nor block name scope.
 	if (buffer_name.empty())
-		buffer_name = join("_", get<SPIRType>(var.basetype).self, "_", var.self);
+	{
+		if (var)
+			buffer_name = join("_", get<SPIRType>(var->basetype).self, "_", var->self);
+		else
+			buffer_name = join("_", type->self);
+	}
 
 	block_names.insert(buffer_name);
 	block_namespace.insert(buffer_name);
 
 	// Save for post-reflection later.
-	declared_block_names[var.self] = buffer_name;
+	if (var)
+		declared_block_names[var->self] = buffer_name;
 
-	statement(layout_for_variable(var), is_coherent ? "coherent " : "", is_restrict ? "restrict " : "",
-	          is_writeonly ? "writeonly " : "", is_readonly ? "readonly " : "", ssbo ? "buffer " : "uniform ",
-	          buffer_name);
+	string layout;
+
+	if (var)
+	{
+		layout = layout_for_variable(*var);
+	}
+	else
+	{
+		auto packing_standard = buffer_to_packing_standard(*type, ssbo, true);
+		layout = join("layout(",
+			to_descriptor_heap_layout(*type, ssbo ? StorageClassStorageBuffer : StorageClassUniform),
+			", ", packing_standard, ") ");
+	}
+
+	statement(layout, is_coherent ? "coherent " : "", is_restrict ? "restrict " : "", is_writeonly ? "writeonly " : "",
+	          is_readonly ? "readonly " : "", (ssbo ? "buffer " : (shared ? "shared " : "uniform ")), buffer_name);
 
 	begin_scope();
 
-	type.member_name_cache.clear();
+	type->member_name_cache.clear();
 
 	uint32_t i = 0;
-	for (auto &member : type.member_types)
+	for (auto &member : type->member_types)
 	{
-		add_member_name(type, i);
-		emit_struct_member(type, member, i);
+		add_member_name(*type, i);
+		emit_struct_member(*type, member, i);
 		i++;
 	}
 
 	// Don't declare empty blocks in GLSL, this is not allowed.
-	if (type_is_empty(type) && !backend.supports_empty_struct)
+	if (type_is_empty(*type) && !backend.supports_empty_struct)
 		statement("int empty_struct_member;");
 
 	// var.self can be used as a backup name for the block name,
 	// so we need to make sure we don't disturb the name here on a recompile.
 	// It will need to be reset if we have to recompile.
-	preserve_alias_on_reset(var.self);
-	add_resource_name(var.self);
-	end_scope_decl(to_name(var.self) + type_to_array_glsl(type, var.self));
+	if (var)
+	{
+		preserve_alias_on_reset(var->self);
+		add_resource_name(var->self);
+		end_scope_decl(to_name(var->self) + type_to_array_glsl(*type, var->self));
+	}
+	else
+	{
+		end_scope_decl(join(to_buffer_pointer_name_prefix(heap_meta->buffer_pointer_id), "ResourceHeap[]"));
+	}
+
 	statement("");
 }
 
@@ -3742,6 +4016,49 @@ void CompilerGLSL::emit_resources()
 		statement("");
 	emitted = false;
 
+	SmallVector<ConstantID, 3> spec_const_dependencies;
+	bool legacy_spec_constant_workgroup = execution.model == ExecutionModelGLCompute && !options.vulkan_semantics &&
+	                                      (execution.workgroup_size.constant != 0 || execution.flags.get(
+		                                       ExecutionModeLocalSizeId));
+	if (legacy_spec_constant_workgroup)
+	{
+		SpecializationConstant wg_x, wg_y, wg_z;
+		get_work_group_size_specialization_constants(wg_x, wg_y, wg_z);
+
+		if (wg_x.id != ConstantID(0))
+			spec_const_dependencies.push_back(wg_x.id);
+		if (wg_y.id != ConstantID(0))
+			spec_const_dependencies.push_back(wg_y.id);
+		if (wg_z.id != ConstantID(0))
+			spec_const_dependencies.push_back(wg_z.id);
+	}
+
+	const auto notify_spec_constant = [&](ConstantID id)
+	{
+		if (legacy_spec_constant_workgroup)
+		{
+			auto itr = std::find(spec_const_dependencies.begin(), spec_const_dependencies.end(), id);
+
+			if (itr == spec_const_dependencies.end())
+				return;
+
+			spec_const_dependencies.erase(itr);
+			if (spec_const_dependencies.empty())
+			{
+				SpecializationConstant wg_x, wg_y, wg_z;
+				// We have declared all dependencies. We must delcare the workgroup size immediately
+				// as subsequent spec constant ops may depend on the declaration.
+				// Newer glslang does not allow gl_WorkGroupSize to be accessed before layout(local_size) in;
+				get_work_group_size_specialization_constants(wg_x, wg_y, wg_z);
+				SmallVector<string> inputs;
+				build_workgroup_size(inputs, wg_x, wg_y, wg_z);
+				statement("layout(", merge(inputs), ") in;");
+				statement("");
+				legacy_spec_constant_workgroup = false;
+			}
+		}
+	};
+
 	// If emitted Vulkan GLSL,
 	// emit specialization constants as actual floats,
 	// spec op expressions will redirect to the constant name.
@@ -3772,11 +4089,15 @@ void CompilerGLSL::emit_resources()
 					emit_constant(c);
 					emitted = true;
 				}
+
+				if (c.specialization)
+					notify_spec_constant(ConstantID(c.self));
 			}
 			else if (id.get_type() == TypeConstantOp)
 			{
 				emit_specialization_constant_op(id.get<SPIRConstantOp>());
 				emitted = true;
+				notify_spec_constant(ConstantID(id.get_id()));
 			}
 			else if (id.get_type() == TypeType)
 			{
@@ -3795,6 +4116,10 @@ void CompilerGLSL::emit_resources()
 					type = &get<SPIRType>(type->parent_type);
 					is_natural_struct = true;
 				}
+
+				// Don't declare these. They purely exist to signal physical layout to OpAbortKHR.
+				if (abort_block_types.count(type->self))
+					is_natural_struct = false;
 
 				if (is_natural_struct)
 				{
@@ -3831,24 +4156,6 @@ void CompilerGLSL::emit_resources()
 	if (emitted)
 		statement("");
 
-	// If we needed to declare work group size late, check here.
-	// If the work group size depends on a specialization constant, we need to declare the layout() block
-	// after constants (and their macros) have been declared.
-	if (execution.model == ExecutionModelGLCompute && !options.vulkan_semantics &&
-	    (execution.workgroup_size.constant != 0 || execution.flags.get(ExecutionModeLocalSizeId)))
-	{
-		SpecializationConstant wg_x, wg_y, wg_z;
-		get_work_group_size_specialization_constants(wg_x, wg_y, wg_z);
-
-		if ((wg_x.id != ConstantID(0)) || (wg_y.id != ConstantID(0)) || (wg_z.id != ConstantID(0)))
-		{
-			SmallVector<string> inputs;
-			build_workgroup_size(inputs, wg_x, wg_y, wg_z);
-			statement("layout(", merge(inputs), ") in;");
-			statement("");
-		}
-	}
-
 	emitted = false;
 
 	if (ir.addressing_model == AddressingModelPhysicalStorageBuffer64)
@@ -3864,12 +4171,13 @@ void CompilerGLSL::emit_resources()
 		});
 	}
 
-	// Output UBOs and SSBOs
+	// Output UBOs, SSBOs, and shared memory blocks using explicit layout
 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t, SPIRVariable &var) {
 		auto &type = this->get<SPIRType>(var.basetype);
 
 		bool is_block_storage = type.storage == StorageClassStorageBuffer || type.storage == StorageClassUniform ||
-		                        type.storage == StorageClassShaderRecordBufferKHR;
+		                        type.storage == StorageClassShaderRecordBufferKHR ||
+		                        type.storage == StorageClassWorkgroup;
 		bool has_block_flags = ir.meta[type.self].decoration.decoration_flags.get(DecorationBlock) ||
 		                       ir.meta[type.self].decoration.decoration_flags.get(DecorationBufferBlock);
 
@@ -4022,6 +4330,54 @@ void CompilerGLSL::emit_resources()
 		}
 	}
 
+	bool needs_hlsl_warning = false;
+
+	for (const auto &heap_type : descriptor_heap_types)
+	{
+		auto &type = get<SPIRType>(heap_type.data_type);
+
+		if (heap_type.hlsl_style_stride)
+			needs_hlsl_warning = true;
+
+		if (type.basetype == SPIRType::Image || type.basetype == SPIRType::AccelerationStructure)
+		{
+			string type_layout;
+
+			if (type.basetype == SPIRType::Image && type.image.sampled == 2 && type.image.format != ImageFormatUnknown)
+			{
+				type_layout = join("layout(", to_descriptor_heap_layout(type), ", ", format_to_glsl(type.image.format), ") ",
+					heap_type.nonwritable ? "readonly " : "",
+					heap_type.nonreadable ? "writeonly " : "",
+					heap_type.coherent ? "coherent " : "",
+					heap_type.is_volatile ? "volatile " : "",
+					heap_type.is_restrict ? "restrict " : "",
+					"uniform ");
+			}
+			else
+				type_layout = join("layout(", to_descriptor_heap_layout(type), ") uniform ");
+
+			statement(type_layout, variable_decl(type, join("spv",
+				to_name(heap_type.name_type ? heap_type.name_type : TypeID(type.self)), "ResourceHeap")), "[];");
+		}
+		else if (type.basetype == SPIRType::Sampler)
+		{
+			statement("layout(", to_descriptor_heap_layout(type), ") uniform ",
+				variable_decl(type, join("spv",
+					to_name(heap_type.name_type ? heap_type.name_type : TypeID(type.self)), "SamplerHeap")), "[];");
+		}
+		else
+		{
+			emit_buffer_block_native(nullptr, &heap_type);
+		}
+	}
+
+	if (needs_hlsl_warning)
+	{
+		statement("// WARNING: HLSL style descriptor heap stride is assumed for one or more descriptors. Allowing for compatibility with HLSL shaders.");
+		statement("// This may be not strictly be compatible with GLSL if sizeof(buffer) != sizeof(image).");
+		statement("// Application side can convert bindless indices accordingly to compensate or use explicit mapping API to configure strides outside SPIRV-Cross.");
+	}
+
 	if (emitted)
 		statement("");
 }
@@ -4111,19 +4467,19 @@ void CompilerGLSL::emit_output_variable_initializer(const SPIRVariable &var)
 					if (type_is_array && !is_control_point)
 					{
 						uint32_t indices[2] = { j, i };
-						auto chain = access_chain_internal(var.self, indices, 2, ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, &meta);
+						auto chain = access_chain_internal(var.self, indices, 2, ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, &meta, nullptr);
 						statement(chain, " = ", lut_name, "[", j, "];");
 					}
 					else if (is_control_point)
 					{
 						uint32_t indices[2] = { invocation_id, member_index_id };
-						auto chain = access_chain_internal(var.self, indices, 2, 0, &meta);
+						auto chain = access_chain_internal(var.self, indices, 2, 0, &meta, nullptr);
 						statement(chain, " = ", lut_name, "[", builtin_to_glsl(BuiltInInvocationId, StorageClassInput), "];");
 					}
 					else
 					{
 						auto chain =
-								access_chain_internal(var.self, &i, 1, ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, &meta);
+								access_chain_internal(var.self, &i, 1, ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, &meta, nullptr);
 						statement(chain, " = ", to_expression(c.subconstants[i]), ";");
 					}
 
@@ -4816,6 +5172,37 @@ void CompilerGLSL::emit_extension_workarounds(ExecutionModel model)
 	}
 }
 
+void CompilerGLSL::emit_polyfills_integer_dot_product()
+{
+	for (auto &op : integer_dot_products_polyfills)
+	{
+		string caps = join("[", CapabilityDotProduct);
+		auto &arg_type = get<SPIRType>(op.argument_type[0]);
+		if (arg_type.basetype == SPIRType::SByte || arg_type.basetype == SPIRType::UByte)
+			caps += join(", ", CapabilityDotProductInput4x8Bit);
+		else if (arg_type.vecsize == 1)
+			caps += join(", ", CapabilityDotProductInput4x8BitPacked);
+		else
+			caps += join(", ", CapabilityDotProductInputAll);
+		caps += "]";
+
+		auto arg0 = type_to_glsl(get<SPIRType>(op.argument_type[0]));
+		auto arg1 = type_to_glsl(get<SPIRType>(op.argument_type[1]));
+		auto acc_arg =
+				(op.op == OpSDotAccSat || op.op == OpUDotAccSat || op.op == OpSUDotAccSat)
+					? (", " + type_to_glsl(get<SPIRType>(op.result_type))) : "";
+
+		bool packed_vector = get<SPIRType>(op.argument_type[0]).vecsize == 1;
+		const char *packed_argument = packed_vector ? ", spirv_literal uint packedFormat" : "";
+
+		statement("spirv_instruction (extensions = [\"SPV_KHR_integer_dot_product\"], capabilities = ",
+		          caps, ", id = ", op.op, ")");
+		statement(type_to_glsl(get<SPIRType>(op.result_type)), " ", integer_dot_product_entry_point(op), "(",
+		          arg0, " arg0, ", arg1, " arg1", acc_arg, packed_argument, ");");
+		statement("");
+	}
+}
+
 void CompilerGLSL::emit_polyfills(uint32_t polyfills, bool relaxed)
 {
 	const char *qual = "";
@@ -5275,6 +5662,14 @@ string CompilerGLSL::address_of_expression(const std::string &expr)
 		return join('&', enclose_expression(expr));
 }
 
+string CompilerGLSL::to_condition_expression(uint32_t id)
+{
+	auto expr = to_expression(id);
+	if (control_flow.strip_condition_parentheses)
+		strip_enclosed_expression(expr);
+	return expr;
+}
+
 // Just like to_expression except that we enclose the expression inside parentheses if needed.
 string CompilerGLSL::to_enclosed_expression(uint32_t id, bool register_expression_read)
 {
@@ -5344,8 +5739,9 @@ string CompilerGLSL::to_enclosed_pointer_expression(uint32_t id, bool register_e
 
 string CompilerGLSL::to_extract_component_expression(uint32_t id, uint32_t index)
 {
+	auto &type = expression_type(id);
 	auto expr = to_enclosed_expression(id);
-	if (has_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked))
+	if (has_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked) || type.vecsize > 4)
 		return join(expr, "[", index, "]");
 	else
 		return join(expr, ".", index_to_swizzle(index));
@@ -5387,6 +5783,51 @@ string CompilerGLSL::to_extract_constant_composite_expression(uint32_t result_ty
 	}
 
 	return constant_expression(tmp);
+}
+
+void CompilerGLSL::reroll_composite_insert_extract(std::string &expr, const SPIRType &expression_type,
+	const SPIRType &return_type, const SPIRType &composite_type, const uint32_t *chain, uint32_t count)
+{
+	const SPIRType *remapped_bool_struct_type = nullptr;
+	const auto *obj_type = &composite_type;
+
+	if (backend.boolean_in_struct_remapped_type != SPIRType::Boolean && expression_type.basetype == SPIRType::Boolean)
+	{
+		for (uint32_t i = 0; i < count; i++)
+		{
+			if (is_array(*obj_type))
+			{
+				obj_type = &get<SPIRType>(obj_type->parent_type);
+			}
+			else if (obj_type->basetype == SPIRType::Struct)
+			{
+				remapped_bool_struct_type = obj_type;
+				obj_type = &get<SPIRType>(obj_type->member_types[chain[i]]);
+			}
+			else if (obj_type->parent_type)
+			{
+				obj_type = &get<SPIRType>(obj_type->parent_type);
+			}
+		}
+	}
+
+	if (remapped_bool_struct_type)
+	{
+		if (is_array(*obj_type))
+		{
+			expr = to_rerolled_array_expression(return_type, expr, *obj_type);
+		}
+		else if (return_type.basetype == SPIRType::Struct)
+		{
+			auto tmp_type = *obj_type;
+			tmp_type.basetype = backend.boolean_in_struct_remapped_type;
+			expr = join(type_to_glsl(tmp_type), "(", expr, ")");
+		}
+		else
+		{
+			expr = join(type_to_glsl(*obj_type), "(", expr, ")");
+		}
+	}
 }
 
 string CompilerGLSL::to_rerolled_array_expression(const SPIRType &parent_type,
@@ -5487,7 +5928,7 @@ string CompilerGLSL::to_non_uniform_aware_expression(uint32_t id)
 {
 	string expr = to_expression(id);
 
-	if (has_decoration(id, DecorationNonUniform))
+	if (is_descriptor_non_uniform(id))
 		convert_non_uniform_expression(expr, id);
 
 	return expr;
@@ -5544,7 +5985,8 @@ string CompilerGLSL::to_expression(uint32_t id, bool register_expression_read)
 			uint32_t physical_type_id = get_extended_decoration(id, SPIRVCrossDecorationPhysicalTypeID);
 			bool is_packed = has_extended_decoration(id, SPIRVCrossDecorationPhysicalTypePacked);
 			bool relaxed = has_decoration(id, DecorationRelaxedPrecision);
-			return convert_row_major_matrix(e.expression, get<SPIRType>(e.expression_type), physical_type_id,
+			auto &value_type = get_pointee_type(get<SPIRType>(e.expression_type));
+			return convert_row_major_matrix(e.expression, value_type, physical_type_id,
 			                                is_packed, relaxed);
 		}
 		else if (flattened_structs.count(id))
@@ -5655,6 +6097,11 @@ string CompilerGLSL::to_expression(uint32_t id, bool register_expression_read)
 	case TypeAccessChain:
 		// We cannot express this type. They only have meaning in other OpAccessChains, OpStore or OpLoad.
 		SPIRV_CROSS_THROW("Access chains have no default expression representation.");
+
+	case TypeConstantData:
+		// This is only intended to be used as part of shader abort and should never be turned
+		// into an actual expression.
+		return "unsupported_constant_data_expression";
 
 	default:
 		return to_name(id);
@@ -5836,6 +6283,9 @@ string CompilerGLSL::constant_op_expression(const SPIRConstantOp &cop)
 		string left_arg = to_enclosed_expression(cop.arguments[0]);
 		string right_arg = to_enclosed_expression(cop.arguments[1]);
 
+		auto &left_type = expression_type(cop.arguments[0]);
+		auto &right_type = expression_type(cop.arguments[1]);
+
 		for (uint32_t i = 2; i < uint32_t(cop.arguments.size()); i++)
 		{
 			uint32_t index = cop.arguments[i];
@@ -5848,11 +6298,17 @@ string CompilerGLSL::constant_op_expression(const SPIRConstantOp &cop)
 			}
 			else if (index >= left_components)
 			{
-				expr += right_arg + "." + "xyzw"[index - left_components];
+				if (right_type.vecsize <= 4)
+					expr += right_arg + "." + "xyzw"[index - left_components];
+				else
+					expr += join(right_arg, "[", index - left_components, "]");
 			}
 			else
 			{
-				expr += left_arg + "." + "xyzw"[index];
+				if (left_type.vecsize <= 4)
+					expr += left_arg + "." + "xyzw"[index];
+				else
+					expr += join(left_arg, "[", index, "]");
 			}
 
 			if (i + 1 < uint32_t(cop.arguments.size()))
@@ -5879,7 +6335,7 @@ string CompilerGLSL::constant_op_expression(const SPIRConstantOp &cop)
 		else
 		{
 			expr = access_chain_internal(cop.arguments[0], &cop.arguments[1], uint32_t(cop.arguments.size() - 1),
-			                             ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, nullptr);
+			                             ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, nullptr, nullptr);
 		}
 		return expr;
 	}
@@ -6049,12 +6505,23 @@ string CompilerGLSL::constant_expression(const SPIRConstant &c,
 		}
 		else
 		{
-			return join(type_to_glsl(type), "(", to_expression(c.subconstants[0]), ")");
+			// HLSL needs to emit scalar-to-vector constructors as C-style type casts, e.g. `(float4)1.0` vs. `vec4(1.0)`.
+			std::string subconst_expr = to_expression(c.subconstants[0]);
+			if (!backend.use_constructor_splatting &&
+				type.vecsize > 1 && type.columns == 1 && is_scalar(get<SPIRType>(expression_type_id(c.subconstants[0]))))
+				return join("(", type_to_glsl(type), ")", subconst_expr);
+			else
+				return join(type_to_glsl(type), "(", subconst_expr, ")");
 		}
+	}
+	else if (c.subconstants.empty() && type.vecsize > 4)
+	{
+		// Null long-vector
+		return join(type_to_glsl(type), "(0)");
 	}
 	else if (!c.subconstants.empty())
 	{
-		// Handles Arrays and structures.
+		// Handles Arrays, structures and long vectors.
 		string res;
 
 		// Only consider the decay if we are inside a struct scope where we are emitting a member with Offset decoration.
@@ -6441,17 +6908,26 @@ std::string CompilerGLSL::convert_double_to_string(const SPIRConstant &c, uint32
 
 string CompilerGLSL::constant_expression_vector(const SPIRConstant &c, uint32_t vector)
 {
-	auto type = get<SPIRType>(c.constant_type);
-	type.columns = 1;
+	const auto &composite_type = get<SPIRType>(c.constant_type);
 
-	auto scalar_type = type;
-	scalar_type.vecsize = 1;
+	if (composite_type.op != OpTypeMatrix && composite_type.op != OpTypeVector &&
+		composite_type.op != OpTypeInt && composite_type.op != OpTypeFloat &&
+		composite_type.op != OpTypeBool && composite_type.op != OpTypeCooperativeMatrixKHR)
+		SPIRV_CROSS_THROW("Unexpected constant expression vector type.");
+
+	const auto *vector_type = &composite_type;
+	if (vector_type->op == OpTypeMatrix)
+		vector_type = &get<SPIRType>(vector_type->parent_type);
+
+	const auto *scalar_type = vector_type;
+	if (scalar_type->op == OpTypeVector || scalar_type->op == OpTypeCooperativeMatrixKHR)
+		scalar_type = &get<SPIRType>(scalar_type->parent_type);
 
 	string res;
 	bool splat = backend.use_constructor_splatting && c.vector_size() > 1;
 	bool swizzle_splat = backend.can_swizzle_scalar && c.vector_size() > 1;
 
-	if (!type_is_floating_point(type))
+	if (!type_is_floating_point(*scalar_type))
 	{
 		// Cannot swizzle literal integers as a special case.
 		swizzle_splat = false;
@@ -6473,7 +6949,7 @@ string CompilerGLSL::constant_expression_vector(const SPIRConstant &c, uint32_t 
 
 	if (splat || swizzle_splat)
 	{
-		if (type.width == 64)
+		if (scalar_type->width == 64)
 		{
 			uint64_t ident = c.scalar_u64(vector, 0);
 			for (uint32_t i = 1; i < c.vector_size(); i++)
@@ -6501,16 +6977,16 @@ string CompilerGLSL::constant_expression_vector(const SPIRConstant &c, uint32_t 
 	}
 
 	if (c.vector_size() > 1 && !swizzle_splat)
-		res += type_to_glsl(type) + "(";
+		res += type_to_glsl(*vector_type) + "(";
 
-	switch (type.basetype)
+	switch (scalar_type->basetype)
 	{
 	case SPIRType::FloatE4M3:
 		if (splat || swizzle_splat)
 		{
 			res += convert_floate4m3_to_string(c, vector, 0);
 			if (swizzle_splat)
-				res = remap_swizzle(get<SPIRType>(c.constant_type), 1, res);
+				res = remap_swizzle(composite_type, 1, res);
 		}
 		else
 		{
@@ -6533,7 +7009,7 @@ string CompilerGLSL::constant_expression_vector(const SPIRConstant &c, uint32_t 
 		{
 			res += convert_half_to_string(c, vector, 0);
 			if (swizzle_splat)
-				res = remap_swizzle(get<SPIRType>(c.constant_type), 1, res);
+				res = remap_swizzle(composite_type, 1, res);
 		}
 		else
 		{
@@ -6556,7 +7032,7 @@ string CompilerGLSL::constant_expression_vector(const SPIRConstant &c, uint32_t 
 		{
 			res += convert_float_to_string(c, vector, 0);
 			if (swizzle_splat)
-				res = remap_swizzle(get<SPIRType>(c.constant_type), 1, res);
+				res = remap_swizzle(composite_type, 1, res);
 		}
 		else
 		{
@@ -6578,7 +7054,7 @@ string CompilerGLSL::constant_expression_vector(const SPIRConstant &c, uint32_t 
 		{
 			res += convert_double_to_string(c, vector, 0);
 			if (swizzle_splat)
-				res = remap_swizzle(get<SPIRType>(c.constant_type), 1, res);
+				res = remap_swizzle(composite_type, 1, res);
 		}
 		else
 		{
@@ -6597,14 +7073,9 @@ string CompilerGLSL::constant_expression_vector(const SPIRConstant &c, uint32_t 
 
 	case SPIRType::Int64:
 	{
-		auto tmp = type;
-		tmp.vecsize = 1;
-		tmp.columns = 1;
-		auto int64_type = type_to_glsl(tmp);
-
 		if (splat)
 		{
-			res += convert_to_string(c.scalar_i64(vector, 0), int64_type, backend.long_long_literal_suffix);
+			res += convert_to_string(c.scalar_i64(vector, 0), type_to_glsl(*scalar_type), backend.long_long_literal_suffix);
 		}
 		else
 		{
@@ -6613,7 +7084,7 @@ string CompilerGLSL::constant_expression_vector(const SPIRConstant &c, uint32_t 
 				if (c.vector_size() > 1 && c.specialization_constant_id(vector, i) != 0)
 					res += to_expression(c.specialization_constant_id(vector, i));
 				else
-					res += convert_to_string(c.scalar_i64(vector, i), int64_type, backend.long_long_literal_suffix);
+					res += convert_to_string(c.scalar_i64(vector, i), type_to_glsl(*scalar_type), backend.long_long_literal_suffix);
 
 				if (i + 1 < c.vector_size())
 					res += ", ";
@@ -6731,7 +7202,7 @@ string CompilerGLSL::constant_expression_vector(const SPIRConstant &c, uint32_t 
 					else
 					{
 						// If backend doesn't have a literal suffix, we need to value cast.
-						res += type_to_glsl(scalar_type);
+						res += type_to_glsl(*scalar_type);
 						res += "(";
 						res += convert_to_string(c.scalar_u16(vector, i));
 						res += ")";
@@ -6765,7 +7236,7 @@ string CompilerGLSL::constant_expression_vector(const SPIRConstant &c, uint32_t 
 					else
 					{
 						// If backend doesn't have a literal suffix, we need to value cast.
-						res += type_to_glsl(scalar_type);
+						res += type_to_glsl(*scalar_type);
 						res += "(";
 						res += convert_to_string(c.scalar_i16(vector, i));
 						res += ")";
@@ -6791,7 +7262,7 @@ string CompilerGLSL::constant_expression_vector(const SPIRConstant &c, uint32_t 
 					res += to_expression(c.specialization_constant_id(vector, i));
 				else
 				{
-					res += type_to_glsl(scalar_type);
+					res += type_to_glsl(*scalar_type);
 					res += "(";
 					res += convert_to_string(c.scalar_u8(vector, i));
 					res += ")";
@@ -6816,7 +7287,7 @@ string CompilerGLSL::constant_expression_vector(const SPIRConstant &c, uint32_t 
 					res += to_expression(c.specialization_constant_id(vector, i));
 				else
 				{
-					res += type_to_glsl(scalar_type);
+					res += type_to_glsl(*scalar_type);
 					res += "(";
 					res += convert_to_string(c.scalar_i8(vector, i));
 					res += ")";
@@ -7336,6 +7807,7 @@ void CompilerGLSL::emit_trinary_func_op_bitextract(uint32_t result_type, uint32_
 	auto op2_expr = to_unpacked_expression(op2);
 
 	// Use value casts here instead. Input must be exactly int or uint, but SPIR-V might be 16-bit.
+	expected_type.op = OpTypeInt;
 	expected_type.basetype = input_type1;
 	expected_type.vecsize = 1;
 	string cast_op1 = expression_type(op1).basetype != input_type1 ?
@@ -7587,7 +8059,7 @@ string CompilerGLSL::legacy_tex_op(const std::string &op, const SPIRType &imgtyp
 	// GLES has very limited support for shadow samplers.
 	// Basically shadow2D and shadow2DProj work through EXT_shadow_samplers,
 	// everything else can just throw
-	bool is_comparison = is_depth_image(imgtype, tex);
+	bool is_comparison = is_depth_image(tex);
 	if (is_comparison && is_legacy_es())
 	{
 		if (op == "texture" || op == "textureProj")
@@ -7776,6 +8248,13 @@ void CompilerGLSL::emit_mix_op(uint32_t result_type, uint32_t id, uint32_t left,
 	}
 	else if (!has_boolean_mix && lerptype.basetype == SPIRType::Boolean)
 	{
+		// Ternary ? is short circuiting, so it introduces control flow.
+		// If an expression inside the ternary is control flow dependent, we break things.
+		// We could be smarter and restore which blocks are invalid after the ternary but that's too much jank.
+		// It's safer to just flush control dependent stuff to temporaries anyway.
+		assert(current_emitting_block);
+		flush_control_dependent_expressions(current_emitting_block->self);
+
 		// Boolean mix not supported on desktop without extension.
 		// Was added in OpenGL 4.5 with ES 3.1 compat.
 		//
@@ -7794,7 +8273,7 @@ void CompilerGLSL::emit_mix_op(uint32_t result_type, uint32_t id, uint32_t left,
 		emit_trinary_func_op(result_type, id, left, right, lerp, "mix");
 }
 
-string CompilerGLSL::to_combined_image_sampler(VariableID image_id, VariableID samp_id)
+string CompilerGLSL::to_combined_image_sampler(VariableID image_id, VariableID samp_id, VariableID &out_combined_id)
 {
 	// Keep track of the array indices we have used to load the image.
 	// We'll need to use the same array index into the combined image sampler array.
@@ -7805,6 +8284,8 @@ string CompilerGLSL::to_combined_image_sampler(VariableID image_id, VariableID s
 		array_expr = image_expr.substr(array_index, string::npos);
 
 	auto &args = current_function->arguments;
+
+	out_combined_id = 0;
 
 	// For GLSL and ESSL targets, we must enumerate all possible combinations for sampler2D(texture2D, sampler) and redirect
 	// all possible combinations into new sampler2D uniforms.
@@ -7836,7 +8317,10 @@ string CompilerGLSL::to_combined_image_sampler(VariableID image_id, VariableID s
 		});
 
 		if (itr != end(combined))
+		{
+			out_combined_id = itr->id;
 			return to_expression(itr->id) + array_expr;
+		}
 		else
 		{
 			SPIRV_CROSS_THROW("Cannot find mapping for combined sampler parameter, was "
@@ -7853,7 +8337,10 @@ string CompilerGLSL::to_combined_image_sampler(VariableID image_id, VariableID s
 		});
 
 		if (itr != end(combined_image_samplers))
+		{
+			out_combined_id = itr->combined_id;
 			return to_expression(itr->combined_id) + array_expr;
+		}
 		else
 		{
 			SPIRV_CROSS_THROW("Cannot find mapping for combined sampler, was build_combined_image_samplers() used "
@@ -7912,7 +8399,8 @@ void CompilerGLSL::emit_sampled_image_op(uint32_t result_type, uint32_t result_i
 	else
 	{
 		// Make sure to suppress usage tracking. It is illegal to create temporaries of opaque types.
-		emit_op(result_type, result_id, to_combined_image_sampler(image_id, samp_id), true, true);
+		VariableID combined_id;
+		emit_op(result_type, result_id, to_combined_image_sampler(image_id, samp_id, combined_id), true, true);
 	}
 
 	// Make sure to suppress usage tracking and any expression invalidation.
@@ -8042,7 +8530,7 @@ std::string CompilerGLSL::to_texture_op(const Instruction &i, bool sparse, bool 
 	auto &result_type = get<SPIRType>(result_type_id);
 
 	inherited_expressions.push_back(coord);
-	if (has_decoration(img, DecorationNonUniform) && !maybe_get_backing_variable(img))
+	if (is_descriptor_non_uniform(img) && !maybe_get_backing_variable(img))
 		nonuniform_expression = true;
 
 	switch (op)
@@ -8096,6 +8584,9 @@ std::string CompilerGLSL::to_texture_op(const Instruction &i, bool sparse, bool 
 
 	case OpImageFetch:
 	case OpImageSparseFetch:
+		if (options.vulkan_semantics && !dummy_sampler_id && (op == OpImageFetch || op == OpImageSparseFetch))
+			require_extension_internal("GL_EXT_samplerless_texture_functions");
+		// fallthrough
 	case OpImageRead: // Reads == fetches in Metal (other langs will not get here)
 		opt = &ops[4];
 		length -= 4;
@@ -8196,6 +8687,17 @@ std::string CompilerGLSL::to_texture_op(const Instruction &i, bool sparse, bool 
 	base_args.is_proj = proj != 0;
 
 	string expr;
+
+	// texture() with bias on sampler2DArrayShadow or samplerCubeArrayShadow requires GL_EXT_texture_shadow_lod.
+	// textureOffset() with bias on sampler2DArrayShadow also requires it.
+	if (bias != 0 && dref != 0 && !fetch && !gather &&
+	    ((imgtype.image.arrayed && imgtype.image.dim == Dim2D) ||
+	     (imgtype.image.arrayed && imgtype.image.dim == DimCube)) &&
+	    is_depth_image(img))
+	{
+		require_extension_internal("GL_EXT_texture_shadow_lod");
+	}
+
 	TextureFunctionNameArguments name_args = {};
 
 	name_args.base = base_args;
@@ -8205,6 +8707,7 @@ std::string CompilerGLSL::to_texture_op(const Instruction &i, bool sparse, bool 
 	name_args.has_dref = dref != 0;
 	name_args.is_sparse_feedback = sparse;
 	name_args.has_min_lod = minlod != 0;
+	name_args.has_bias = bias != 0;
 	name_args.lod = lod;
 	expr += to_function_name(name_args);
 	expr += "(";
@@ -8240,7 +8743,7 @@ std::string CompilerGLSL::to_texture_op(const Instruction &i, bool sparse, bool 
 	expr += ")";
 
 	// texture(samplerXShadow) returns float. shadowX() returns vec4, but only in desktop GLSL. Swizzle here.
-	if (is_legacy() && !options.es && is_depth_image(imgtype, img))
+	if (is_legacy() && !options.es && is_depth_image(img))
 		expr += ".r";
 
 	// Sampling from a texture which was deduced to be a depth image, might actually return 1 component here.
@@ -8251,16 +8754,16 @@ std::string CompilerGLSL::to_texture_op(const Instruction &i, bool sparse, bool 
 		const auto *combined = maybe_get<SPIRCombinedImageSampler>(img);
 		VariableID image_id = combined ? combined->image : img;
 
-		if (combined && is_depth_image(imgtype, combined->image))
+		if (combined && is_depth_image(combined->image))
 			image_is_depth = true;
-		else if (is_depth_image(imgtype, img))
+		else if (is_depth_image(img))
 			image_is_depth = true;
 
 		// We must also check the backing variable for the image.
 		// We might have loaded an OpImage, and used that handle for two different purposes.
 		// Once with comparison, once without.
 		auto *image_variable = maybe_get_backing_variable(image_id);
-		if (image_variable && is_depth_image(get<SPIRType>(image_variable->basetype), image_variable->self))
+		if (image_variable && is_depth_image(image_variable->self))
 			image_is_depth = true;
 
 		if (image_is_depth)
@@ -8289,13 +8792,16 @@ bool CompilerGLSL::expression_is_constant_null(uint32_t id) const
 	return c->constant_is_null();
 }
 
-bool CompilerGLSL::expression_is_non_value_type_array(uint32_t ptr)
+bool CompilerGLSL::expression_is_non_value_type_array(uint32_t value_type_id, uint32_t ptr)
 {
-	auto &type = expression_type(ptr);
-	if (!is_array(get_pointee_type(type)))
+	auto &type = get<SPIRType>(value_type_id);
+	if (!is_array(type))
 		return false;
 
 	if (!backend.array_is_value_type)
+		return true;
+
+	if (!backend.array_is_value_type_in_buffer_blocks && maybe_get_backing_buffer_pointer(ptr))
 		return true;
 
 	auto *var = maybe_get_backing_variable(ptr);
@@ -8303,6 +8809,8 @@ bool CompilerGLSL::expression_is_non_value_type_array(uint32_t ptr)
 		return false;
 
 	auto &backed_type = get<SPIRType>(var->basetype);
+
+	// Only consider explicitly laid out types here, not IO blocks.
 	return !backend.array_is_value_type_in_buffer_blocks && backed_type.basetype == SPIRType::Struct &&
 	       has_member_decoration(backed_type.self, 0, DecorationOffset);
 }
@@ -8328,14 +8836,17 @@ string CompilerGLSL::to_function_name(const TextureFunctionNameArguments &args)
 	// This happens for HLSL SampleCmpLevelZero on Texture2DArray and TextureCube.
 	bool workaround_lod_array_shadow_as_grad = false;
 	if (((imgtype.image.arrayed && imgtype.image.dim == Dim2D) || imgtype.image.dim == DimCube) &&
-	    is_depth_image(imgtype, tex) && args.lod && !args.base.is_fetch)
+	    is_depth_image(tex) && args.lod && !args.base.is_fetch)
 	{
-		if (!expression_is_constant_null(args.lod))
+		if (has_extension("GL_EXT_texture_shadow_lod") ||
+		    options.vulkan_semantics || !expression_is_constant_null(args.lod))
 		{
-			SPIRV_CROSS_THROW("textureLod on sampler2DArrayShadow is not constant 0.0. This cannot be "
-			                  "expressed in GLSL.");
+			require_extension_internal("GL_EXT_texture_shadow_lod");
 		}
-		workaround_lod_array_shadow_as_grad = true;
+		else
+		{
+			workaround_lod_array_shadow_as_grad = true;
+		}
 	}
 
 	if (args.is_sparse_feedback)
@@ -8404,7 +8915,8 @@ std::string CompilerGLSL::convert_separate_image_to_expression(uint32_t id)
 					SPIRV_CROSS_THROW("Cannot find dummy sampler ID. Was "
 					                  "build_dummy_sampler_for_combined_images() called?");
 
-				return to_combined_image_sampler(id, dummy_sampler_id);
+				VariableID combined_id;
+				return to_combined_image_sampler(id, dummy_sampler_id, combined_id);
 			}
 		}
 	}
@@ -8470,9 +8982,11 @@ string CompilerGLSL::to_function_args(const TextureFunctionArguments &args, bool
 	// To emulate this, we will have to use textureGrad with a constant gradient of 0.
 	// The workaround will assert that the LOD is in fact constant 0, or we cannot emit correct code.
 	// This happens for HLSL SampleCmpLevelZero on Texture2DArray and TextureCube.
+	// If GL_EXT_texture_shadow_lod is in use, textureLod is available directly with arbitrary LOD.
 	bool workaround_lod_array_shadow_as_grad =
 	    ((imgtype.image.arrayed && imgtype.image.dim == Dim2D) || imgtype.image.dim == DimCube) &&
-	    is_depth_image(imgtype, img) && args.lod != 0 && !args.base.is_fetch;
+	    is_depth_image(img) && args.lod != 0 && !args.base.is_fetch &&
+	    !has_extension("GL_EXT_texture_shadow_lod");
 
 	if (args.dref)
 	{
@@ -10475,6 +10989,15 @@ string CompilerGLSL::builtin_to_glsl(BuiltIn builtin, StorageClass storage)
 		return "gl_ClusterIDNV";
 	}
 
+	case BuiltInResourceHeapEXT:
+		// This builtin name is a placeholder.
+		// We will override this name later with prefix per actual type.
+		// However, this allows untyped access chain to index into the heap directly.
+		return "ResourceHeap";
+
+	case BuiltInSamplerHeapEXT:
+		return "SamplerHeap";
+
 	default:
 		return join("gl_BuiltIn_", convert_to_string(builtin));
 	}
@@ -10535,8 +11058,14 @@ bool CompilerGLSL::access_chain_needs_stage_io_builtin_translation(uint32_t)
 	return true;
 }
 
+string CompilerGLSL::flattened_arrayed_builtin_name(uint32_t, BuiltIn)
+{
+	return {};
+}
+
 string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indices, uint32_t count,
-                                           AccessChainFlags flags, AccessChainMeta *meta)
+                                           AccessChainFlags flags, AccessChainMeta *meta,
+                                           const SPIRType *untyped_data_type)
 {
 	string expr;
 
@@ -10562,7 +11091,12 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 	// Start traversing type hierarchy at the proper non-pointer types,
 	// but keep type_id referencing the original pointer for use below.
 	uint32_t type_id = expression_type_id(base);
-	const auto *type = &get_pointee_type(type_id);
+
+	// If nullptr we're doing untyped pointers.
+	// For now we don't really care about types since we're just doing a single index into the heap.
+	// If we intend to support complete untyped pointers usage later, we need to pass down the base type
+	// and override chain type based on that.
+	const auto *type = untyped_data_type ? untyped_data_type : &get_pointee_type(type_id);
 
 	if (!backend.native_pointers)
 	{
@@ -10578,6 +11112,14 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 		expr = join("(", dereference_expression(*type, expr), ")");
 
 	bool access_chain_is_arrayed = expr.find_first_of('[') != string::npos;
+	// A pointer loaded from memory is a new pointer, so an OpPtrAccessChain on it
+	// must not fold its index into the [n] of the chain that produced it.
+	if (ptr_chain)
+	{
+		auto *base_expr = maybe_get<SPIRExpression>(base);
+		if (base_expr && !base_expr->access_chain)
+			access_chain_is_arrayed = false;
+	}
 	bool row_major_matrix_needs_conversion = is_non_native_row_major_matrix(base);
 	bool is_packed = has_extended_decoration(base, SPIRVCrossDecorationPhysicalTypePacked);
 	uint32_t physical_type = get_extended_decoration(base, SPIRVCrossDecorationPhysicalTypeID);
@@ -10594,10 +11136,14 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 		access_meshlet_position_y = base_expr->access_meshlet_position_y;
 	}
 
-	// If we are translating access to a structured buffer, the first subscript '._m0' must be hidden
+	// If we are translating access to a structured buffer, the first subscript '._m0' must be hidden.
 	bool hide_first_subscript = count > 1 && is_user_type_structured(base);
 
-	const auto append_index = [&](uint32_t index, bool is_literal, bool is_ptr_chain = false) {
+	// If we're doing untyped access into a struct containing descriptors, skip the first index.
+	if (untyped_data_type && is_struct_wrapped_opaque_descriptor_array(*untyped_data_type))
+		hide_first_subscript = true;
+
+	const auto append_index = [&](uint32_t index, bool is_literal, bool is_ptr_chain) {
 		AccessChainFlags mod_flags = flags;
 		if (!is_literal)
 			mod_flags &= ~ACCESS_CHAIN_INDEX_IS_LITERAL_BIT;
@@ -10755,7 +11301,7 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 				case BuiltInClipDistance:
 					if (type->array.size() == 1) // Red herring. Only consider block IO for two-dimensional arrays here.
 					{
-						append_index(index, is_literal);
+						append_index(index, is_literal, false);
 						break;
 					}
 					// fallthrough
@@ -10768,7 +11314,7 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 					else if (var->storage == StorageClassOutput)
 						expr = join("gl_out[", to_expression(index, register_expression_read), "].", expr);
 					else
-						append_index(index, is_literal);
+						append_index(index, is_literal, false);
 					break;
 
 				case BuiltInPrimitiveId:
@@ -10779,11 +11325,11 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 					if (mesh_shader)
 						expr = join("gl_MeshPrimitivesEXT[", to_expression(index, register_expression_read), "].", expr);
 					else
-						append_index(index, is_literal);
+						append_index(index, is_literal, false);
 					break;
 
 				default:
-					append_index(index, is_literal);
+					append_index(index, is_literal, false);
 					break;
 				}
 			}
@@ -10824,7 +11370,7 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 				// Some builtins are arrays in SPIR-V but not in other languages, e.g. gl_SampleMask[] is an array in SPIR-V but not in Metal.
 				// By throwing away the index, we imply the index was 0, which it must be for gl_SampleMask.
 				// For literal indices we are working on composites, so we ignore this since we have already converted to proper array.
-				append_index(index, is_literal);
+				append_index(index, is_literal, false);
 			}
 
 			if (var && has_decoration(var->self, DecorationBuiltIn) &&
@@ -10832,6 +11378,15 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 			    get_execution_model() == ExecutionModelMeshEXT)
 			{
 				access_meshlet_position_y = true;
+			}
+
+			if (get<SPIRType>(type->parent_type).op == OpTypeStruct &&
+			    has_decoration(type->parent_type, DecorationArrayStride))
+			{
+				uint32_t native_stride = get_decoration(type->parent_type, DecorationArrayStride);
+				uint32_t array_stride = get_decoration(type_id, DecorationArrayStride);
+				if (native_stride != array_stride)
+					expr += ".data";
 			}
 
 			type_id = type->parent_type;
@@ -10872,7 +11427,15 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 				BuiltIn builtin = BuiltInMax;
 				if (is_member_builtin(*type, index, &builtin) && access_chain_needs_stage_io_builtin_translation(base))
 				{
-					if (access_chain_is_arrayed)
+					string flat_name = access_chain_is_arrayed ? flattened_arrayed_builtin_name(base, builtin) : string();
+					auto *flat_var = flat_name.empty() ? nullptr : maybe_get_backing_variable(base);
+					string block_name = flat_var ? to_name(flat_var->self) : string();
+					if (!block_name.empty() && expr.compare(0, block_name.size(), block_name) == 0)
+					{
+						// gl_in[i].gl_Position -> gl_PositionIn[i]: keep the subscripts, swap the block name.
+						expr = flat_name + expr.substr(block_name.size());
+					}
+					else if (access_chain_is_arrayed)
 					{
 						expr += ".";
 						expr += builtin_to_glsl(builtin, type->storage);
@@ -10918,7 +11481,14 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 			else
 				physical_type = 0;
 
-			row_major_matrix_needs_conversion = member_is_non_native_row_major_matrix(*type, index);
+			// GLSL does not allow `layout(row_major)` qualifier inside bare struct declarations.
+			// Structs used as members of UBO/SSBO blocks can have layout qualifiers applied at the block level.
+			// Push constant blocks in OpenGL are also emitted as bare structs (without Block decoration in output).
+			auto *var = maybe_get_backing_variable(base);
+			const bool is_push_constant_emulated = !options.vulkan_semantics && var != nullptr && var->storage == StorageClassPushConstant;
+
+			row_major_matrix_needs_conversion = member_is_non_native_row_major_matrix(*type, index, is_push_constant_emulated);
+			type_id = type->member_types[index];
 			type = &get<SPIRType>(type->member_types[index]);
 		}
 		// Matrix -> Vector
@@ -10949,7 +11519,7 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 			type = &get<SPIRType>(type_id);
 		}
 		// Vector -> Scalar
-		else if (type->op == OpTypeCooperativeMatrixKHR || type->vecsize > 1)
+		else if (type->op == OpTypeCooperativeMatrixKHR || type->op == OpTypeVector)
 		{
 			string deferred_index;
 			if (row_major_matrix_needs_conversion)
@@ -11000,6 +11570,9 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 			else
 				ignore_potential_sliced_writes = true;
 
+			if (type->op == OpTypeCooperativeMatrixKHR)
+				expr += backend.cooperative_matrix_element_access;
+
 			if (!row_major_matrix_needs_conversion && !ignore_potential_sliced_writes)
 			{
 				// On some backends, we might not be able to safely access individual scalars in a vector.
@@ -11013,7 +11586,8 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 			{
 				bool out_of_bounds = index >= type->vecsize && type->op != OpTypeCooperativeMatrixKHR;
 
-				if (!is_packed && !row_major_matrix_needs_conversion && type->op != OpTypeCooperativeMatrixKHR)
+				if (!is_packed && !row_major_matrix_needs_conversion && type->op != OpTypeCooperativeMatrixKHR &&
+				    type->vecsize <= 4)
 				{
 					expr += ".";
 					expr += index_to_swizzle(out_of_bounds ? 0 : index);
@@ -11024,14 +11598,15 @@ string CompilerGLSL::access_chain_internal(uint32_t base, const uint32_t *indice
 					expr += join("[", out_of_bounds ? 0 : index, "]");
 				}
 			}
-			else if (ir.ids[index].get_type() == TypeConstant && !is_packed && !row_major_matrix_needs_conversion)
+			else if (ir.ids[index].get_type() == TypeConstant && !is_packed && !row_major_matrix_needs_conversion &&
+			         type->op != OpTypeCooperativeMatrixKHR)
 			{
 				auto &c = get<SPIRConstant>(index);
 				bool out_of_bounds = (c.scalar() >= type->vecsize);
 
-				if (c.specialization)
+				if (c.specialization || type->vecsize > 4)
 				{
-					// If the index is a spec constant, we cannot turn extract into a swizzle.
+					// If the index is a spec constant or long vector, we cannot turn extract into a swizzle.
 					expr += join("[", out_of_bounds ? "0" : to_expression(index), "]");
 				}
 				else
@@ -11130,16 +11705,19 @@ string CompilerGLSL::to_flattened_struct_member(const string &basename, const SP
 	return ret;
 }
 
-uint32_t CompilerGLSL::get_physical_type_stride(const SPIRType &) const
+uint32_t CompilerGLSL::get_physical_type_id_stride(TypeID) const
 {
-	SPIRV_CROSS_THROW("Invalid to call get_physical_type_stride on a backend without native pointer support.");
+	SPIRV_CROSS_THROW("Invalid to call get_physical_type_id_stride on a backend without native pointer support.");
 }
 
 string CompilerGLSL::access_chain(uint32_t base, const uint32_t *indices, uint32_t count, const SPIRType &target_type,
-                                  AccessChainMeta *meta, bool ptr_chain)
+                                  AccessChainMeta *meta, bool ptr_chain, const SPIRType *untyped_data_type)
 {
 	if (flattened_buffer_blocks.count(base))
 	{
+		if (untyped_data_type)
+			SPIRV_CROSS_THROW("Flattening not compatible with untyped pointers.");
+
 		uint32_t matrix_stride = 0;
 		uint32_t array_stride = 0;
 		bool need_transpose = false;
@@ -11157,6 +11735,9 @@ string CompilerGLSL::access_chain(uint32_t base, const uint32_t *indices, uint32
 	}
 	else if (flattened_structs.count(base) && count > 0)
 	{
+		if (untyped_data_type)
+			SPIRV_CROSS_THROW("Flattening not compatible with untyped pointers.");
+
 		AccessChainFlags flags = ACCESS_CHAIN_CHAIN_ONLY_BIT | ACCESS_CHAIN_SKIP_REGISTER_EXPRESSION_READ_BIT;
 		if (ptr_chain)
 			flags |= ACCESS_CHAIN_PTR_CHAIN_BIT;
@@ -11168,7 +11749,7 @@ string CompilerGLSL::access_chain(uint32_t base, const uint32_t *indices, uint32
 				meta->flattened_struct = target_type.basetype == SPIRType::Struct;
 		}
 
-		auto chain = access_chain_internal(base, indices, count, flags, nullptr).substr(1);
+		auto chain = access_chain_internal(base, indices, count, flags, nullptr, nullptr).substr(1);
 		if (meta)
 		{
 			meta->need_transpose = false;
@@ -11193,19 +11774,19 @@ string CompilerGLSL::access_chain(uint32_t base, const uint32_t *indices, uint32
 				// If there is a mismatch we have to go via 64-bit pointer arithmetic :'(
 				// Using packed hacks only gets us so far, and is not designed to deal with pointer to
 				// random values. It works for structs though.
-				auto &pointee_type = get_pointee_type(get<SPIRType>(type_id));
-				uint32_t physical_stride = get_physical_type_stride(pointee_type);
+				TypeID pointee_type_id = get_pointee_type_id(type_id);
+				uint32_t physical_stride = get_physical_type_id_stride(pointee_type_id);
 				uint32_t requested_stride = get_decoration(type_id, DecorationArrayStride);
 				if (physical_stride != requested_stride)
 				{
 					flags |= ACCESS_CHAIN_PTR_CHAIN_POINTER_ARITH_BIT;
-					if (is_vector(pointee_type))
+					if (is_vector(get<SPIRType>(pointee_type_id)))
 						flags |= ACCESS_CHAIN_PTR_CHAIN_CAST_TO_SCALAR_BIT;
 				}
 			}
 		}
 
-		return access_chain_internal(base, indices, count, flags, meta);
+		return access_chain_internal(base, indices, count, flags, meta, untyped_data_type);
 	}
 }
 
@@ -11705,6 +12286,9 @@ bool CompilerGLSL::should_forward(uint32_t id) const
 	if (is_immutable(id))
 		return true;
 
+	if (expr && expr->buffer_pointer)
+		return true;
+
 	return false;
 }
 
@@ -11793,6 +12377,8 @@ void CompilerGLSL::register_impure_function_call()
 		flush_dependees(get<SPIRVariable>(global));
 	for (auto aliased : aliased_variables)
 		flush_dependees(get<SPIRVariable>(aliased));
+	for (auto ptr : buffer_pointer_variables)
+		flush_dependees(get<SPIRExpression>(ptr));
 }
 
 void CompilerGLSL::register_call_out_argument(uint32_t id)
@@ -12052,7 +12638,7 @@ bool CompilerGLSL::skip_argument(uint32_t id) const
 	return false;
 }
 
-bool CompilerGLSL::optimize_read_modify_write(const SPIRType &type, const string &lhs, const string &rhs)
+bool CompilerGLSL::optimize_read_modify_write(const SPIRType &type, const string &lhs, const string &rhs, uint32_t lhs_id)
 {
 	// Do this with strings because we have a very clear pattern we can check for and it avoids
 	// adding lots of special cases to the code emission.
@@ -12079,6 +12665,11 @@ bool CompilerGLSL::optimize_read_modify_write(const SPIRType &type, const string
 
 	char bop = rhs[op];
 	auto expr = rhs.substr(lhs.size() + 3);
+
+	// PowerVR GLES drivers silently drop bitwise compound assignments (|=, &=, ^=) when the lhs is
+	// mediump/lowp and the rhs has higher precision. Write these out as "a = a | b" instead.
+	if (options.es && (bop == '|' || bop == '&' || bop == '^') && lhs_id && has_decoration(lhs_id, DecorationRelaxedPrecision))
+		return false;
 
 	// Avoids false positives where we get a = a * b + c.
 	// Normally, these expressions are always enclosed, but unexpected code paths may end up hitting this.
@@ -12208,7 +12799,7 @@ void CompilerGLSL::emit_store_statement(uint32_t lhs_expression, uint32_t rhs_ex
 		if (!unroll_array_to_complex_store(lhs_expression, rhs_expression))
 		{
 			auto lhs = to_dereferenced_expression(lhs_expression);
-			if (has_decoration(lhs_expression, DecorationNonUniform))
+			if (is_descriptor_non_uniform(lhs_expression))
 				convert_non_uniform_expression(lhs, lhs_expression);
 
 			// We might need to cast in order to store to a builtin.
@@ -12218,7 +12809,7 @@ void CompilerGLSL::emit_store_statement(uint32_t lhs_expression, uint32_t rhs_ex
 			// While this is purely cosmetic, this is important for legacy ESSL where loop
 			// variable increments must be in either i++ or i += const-expr.
 			// Without this, we end up with i = i + 1, which is correct GLSL, but not correct GLES 2.0.
-			if (!optimize_read_modify_write(expression_type(rhs_expression), lhs, rhs))
+			if (!optimize_read_modify_write(expression_type(rhs_expression), lhs, rhs, lhs_expression))
 				statement(lhs, " = ", rhs, ";");
 		}
 		register_write(lhs_expression);
@@ -12426,6 +13017,18 @@ static bool opcode_is_precision_sensitive_operation(Op op)
 	case OpConvertUToF:
 	case OpConvertFToU:
 	case OpConvertFToS:
+	case OpShiftLeftLogical:
+	case OpShiftRightLogical:
+	case OpShiftRightArithmetic:
+	case OpBitwiseOr:
+	case OpBitwiseXor:
+	case OpBitwiseAnd:
+	case OpNot:
+	case OpBitFieldInsert:
+	case OpBitFieldSExtract:
+	case OpBitFieldUExtract:
+	case OpBitReverse:
+	case OpBitCount:
 		return true;
 
 	default:
@@ -12599,6 +13202,26 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		// If an expression is mutable and forwardable, we speculate that it is immutable.
 		bool forward = should_forward(ptr) && forced_temporaries.find(id) == end(forced_temporaries);
 
+		// Volatile memory access requires the value be read exactly once from
+		// memory.  Do not forward the expression so that re-evaluation at each
+		// use site cannot re-read potentially modified memory.
+		// FIXME: To force implementations to actually respect the volatile nature of the load,
+		// the block itself must be marked volatile, or VulkanMM is used to do an explicit volatile load.
+		if (forward && length >= 4 && (ops[3] & MemoryAccessVolatileMask) != 0)
+			forward = false;
+
+		// If trying to load raw BDA pointers, we may not be able to rely on aliasing rules, especially
+		// if that pointer came from bitcasts or similar.
+		// We won't be able to tie the loaded expression to a flushable memory declaration,
+		// so have to block forwarding early.
+		// If the BDA expression is loaded from a memory declaration, the memory declaration decides.
+		if (forward && expression_type(ptr).storage == StorageClassPhysicalStorageBuffer &&
+			!maybe_get_backing_variable(ptr) &&
+			!maybe_get_backing_buffer_pointer(ptr))
+		{
+			forward = false;
+		}
+
 		// If loading a non-native row-major matrix, mark the expression as need_transpose.
 		bool need_transpose = false;
 		bool old_need_transpose = false;
@@ -12662,7 +13285,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		// Also, loading from gl_SampleMask array needs special unroll.
 		unroll_array_from_complex_load(id, ptr, expr);
 
-		if (!type_is_opaque_value(type) && has_decoration(ptr, DecorationNonUniform))
+		if (!type_is_opaque_value(type) && is_descriptor_non_uniform(ptr))
 		{
 			// If we're loading something non-opaque, we need to handle non-uniform descriptor access.
 			convert_non_uniform_expression(expr, ptr);
@@ -12682,7 +13305,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		bool usage_tracking = flattened && (type.basetype == SPIRType::Struct || (type.columns > 1));
 
 		SPIRExpression *e = nullptr;
-		if (!forward && expression_is_non_value_type_array(ptr))
+		if (!forward && expression_is_non_value_type_array(result_type, ptr))
 		{
 			// Complicated load case where we need to make a copy of ptr, but we cannot, because
 			// it is an array, and our backend does not support arrays as value types.
@@ -12720,11 +13343,41 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		break;
 	}
 
+	case OpUntypedPtrAccessChainKHR:
+		SPIRV_CROSS_THROW("OpUntypedPtrAccessChainKHR is not supported.");
+		break;
+
+	case OpUntypedAccessChainKHR:
+	case OpUntypedInBoundsAccessChainKHR:
 	case OpInBoundsAccessChain:
 	case OpAccessChain:
 	case OpPtrAccessChain:
 	{
-		auto *var = maybe_get<SPIRVariable>(ops[2]);
+		bool untyped = opcode == OpUntypedAccessChainKHR || opcode == OpUntypedInBoundsAccessChainKHR;
+
+		uint32_t type_id = ops[0];
+		uint32_t result_id = ops[1];
+		uint32_t ptr_id = ops[untyped ? 3 : 2];
+		uint32_t indices_start = untyped ? 4 : 3;
+
+		if (untyped)
+		{
+			auto *var = maybe_get_backing_variable(ptr_id);
+			// Buffer pointers stop the loaded from chain to deal with aliasing better, so carve that out specifically.
+			auto *expr = maybe_get_backing_buffer_pointer(ptr_id);
+
+			if (!expr)
+			{
+				if (!var || !has_decoration(var->self, DecorationBuiltIn) ||
+					(BuiltIn(get_decoration(var->self, DecorationBuiltIn)) != BuiltInResourceHeapEXT &&
+					 BuiltIn(get_decoration(var->self, DecorationBuiltIn)) != BuiltInSamplerHeapEXT))
+				{
+					SPIRV_CROSS_THROW("Untyped pointer access chains are currently only supported for descriptor heap access.");
+				}
+			}
+		}
+
+		auto *var = maybe_get<SPIRVariable>(ptr_id);
 		if (var)
 			flush_variable_declaration(var->self);
 
@@ -12732,57 +13385,85 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		// If an expression is mutable and forwardable, we speculate that it is immutable.
 		AccessChainMeta meta;
 		bool ptr_chain = opcode == OpPtrAccessChain;
-		auto &target_type = get<SPIRType>(ops[0]);
-		auto e = access_chain(ops[2], &ops[3], length - 3, target_type, &meta, ptr_chain);
+		auto &target_type = get<SPIRType>(type_id);
+		auto e = access_chain(ptr_id, &ops[indices_start], length - indices_start, target_type, &meta, ptr_chain,
+		                      untyped ? &get<SPIRType>(ops[2]) : nullptr);
+
+		if (untyped)
+		{
+			auto &base_data_type = get<SPIRType>(ops[2]);
+			bool is_struct_wrapped_runtime_array = is_struct_wrapped_opaque_descriptor_array(base_data_type);
+
+			TypeID descriptor_array_type_id = ops[2];
+			if (is_struct_wrapped_runtime_array)
+				descriptor_array_type_id = base_data_type.member_types.front();
+
+			auto &data_type = get<SPIRType>(descriptor_array_type_id);
+			auto *ptr_expr = maybe_get<SPIRExpression>(ptr_id);
+			if (data_type.basetype == SPIRType::Image || data_type.basetype == SPIRType::Sampler ||
+				data_type.basetype == SPIRType::AccelerationStructure ||
+				(ptr_expr && ptr_expr->buffer_pointer))
+			{
+				// We can resolve this type now.
+				// For further buffer access chains, we don't do any fixups since we have resolved to proper types.
+				// For buffer types we only prepend when the access chain starts from a BufferPointerEXT base.
+				// Multi-stage access chains are not possible for image types.
+				if (ptr_expr && ptr_expr->buffer_pointer)
+					e = join(to_buffer_pointer_name_prefix(ptr_expr->self), e);
+				else
+					e = join("spv", to_name(base_data_type.self), e);
+			}
+		}
 
 		// If the base is flattened UBO of struct type, the expression has to be a composite.
 		// In that case, backends which do not support inline syntax need it to be bound to a temporary.
 		// Otherwise, invalid expressions like ({UBO[0].xyz, UBO[0].w, UBO[1]}).member are emitted.
 		bool requires_temporary = false;
-		if (flattened_buffer_blocks.count(ops[2]) && target_type.basetype == SPIRType::Struct)
+		if (flattened_buffer_blocks.count(ptr_id) && target_type.basetype == SPIRType::Struct)
 			requires_temporary = !backend.can_declare_struct_inline;
 
 		auto &expr = requires_temporary ?
-                         emit_op(ops[0], ops[1], std::move(e), false) :
-                         set<SPIRExpression>(ops[1], std::move(e), ops[0], should_forward(ops[2]));
+                         emit_op(type_id, result_id, std::move(e), false) :
+                         set<SPIRExpression>(result_id, std::move(e), type_id, should_forward(ptr_id));
 
-		auto *backing_variable = maybe_get_backing_variable(ops[2]);
-		expr.loaded_from = backing_variable ? backing_variable->self : ID(ops[2]);
+		auto *backing_variable = maybe_get_backing_variable(ptr_id);
+		expr.loaded_from = backing_variable ? backing_variable->self : ID(ptr_id);
 		expr.need_transpose = meta.need_transpose;
 		expr.access_chain = true;
 		expr.access_meshlet_position_y = meta.access_meshlet_position_y;
 
 		// Mark the result as being packed. Some platforms handled packed vectors differently than non-packed.
 		if (meta.storage_is_packed)
-			set_extended_decoration(ops[1], SPIRVCrossDecorationPhysicalTypePacked);
+			set_extended_decoration(result_id, SPIRVCrossDecorationPhysicalTypePacked);
 		if (meta.storage_physical_type != 0)
-			set_extended_decoration(ops[1], SPIRVCrossDecorationPhysicalTypeID, meta.storage_physical_type);
+			set_extended_decoration(result_id, SPIRVCrossDecorationPhysicalTypeID, meta.storage_physical_type);
 		if (meta.storage_is_invariant)
-			set_decoration(ops[1], DecorationInvariant);
+			set_decoration(result_id, DecorationInvariant);
 		if (meta.flattened_struct)
-			flattened_structs[ops[1]] = true;
+			flattened_structs[result_id] = true;
 		if (meta.relaxed_precision && backend.requires_relaxed_precision_analysis)
-			set_decoration(ops[1], DecorationRelaxedPrecision);
+			set_decoration(result_id, DecorationRelaxedPrecision);
 		if (meta.chain_is_builtin)
-			set_decoration(ops[1], DecorationBuiltIn, meta.builtin);
+			set_decoration(result_id, DecorationBuiltIn, meta.builtin);
 
 		// If we have some expression dependencies in our access chain, this access chain is technically a forwarded
 		// temporary which could be subject to invalidation.
 		// Need to assume we're forwarded while calling inherit_expression_depdendencies.
-		forwarded_temporaries.insert(ops[1]);
+		forwarded_temporaries.insert(result_id);
 		// The access chain itself is never forced to a temporary, but its dependencies might.
-		suppressed_usage_tracking.insert(ops[1]);
+		suppressed_usage_tracking.insert(result_id);
 
-		for (uint32_t i = 2; i < length; i++)
+		// Include the base pointer.
+		for (uint32_t i = indices_start - 1; i < length; i++)
 		{
-			inherit_expression_dependencies(ops[1], ops[i]);
+			inherit_expression_dependencies(result_id, ops[i]);
 			add_implied_read_expression(expr, ops[i]);
 		}
 
 		// If we have no dependencies after all, i.e., all indices in the access chain are immutable temporaries,
 		// we're not forwarded after all.
 		if (expr.expression_dependencies.empty())
-			forwarded_temporaries.erase(ops[1]);
+			forwarded_temporaries.erase(result_id);
 
 		break;
 	}
@@ -12816,15 +13497,80 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		break;
 	}
 
+	case OpUntypedArrayLengthKHR:
 	case OpArrayLength:
 	{
+		bool untyped = opcode == OpUntypedArrayLengthKHR;
 		uint32_t result_type = ops[0];
 		uint32_t id = ops[1];
-		auto e = access_chain_internal(ops[2], &ops[3], length - 3, ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, nullptr);
-		if (has_decoration(ops[2], DecorationNonUniform))
-			convert_non_uniform_expression(e, ops[2]);
-		set<SPIRExpression>(id, join(type_to_glsl(get<SPIRType>(result_type)), "(", e, ".length())"), result_type,
-		                    true);
+
+		const SPIRType *untyped_data_type = untyped ? &get<SPIRType>(ops[2]) : nullptr;
+		uint32_t ptr_id = ops[untyped ? 3 : 2];
+		uint32_t index_offset = untyped ? 4 : 3;
+
+		auto e = access_chain_internal(ptr_id, &ops[index_offset], length - index_offset,
+		                               ACCESS_CHAIN_INDEX_IS_LITERAL_BIT,
+		                               nullptr, untyped_data_type);
+
+		if (untyped)
+		{
+			auto *ptr_expr = maybe_get<SPIRExpression>(ptr_id);
+			if (ptr_expr && ptr_expr->buffer_pointer)
+				e = join(to_buffer_pointer_name_prefix(ptr_expr->self), e);
+		}
+
+		if (is_descriptor_non_uniform(ptr_id))
+			convert_non_uniform_expression(e, ptr_id);
+		set<SPIRExpression>(id, join(type_to_glsl(get<SPIRType>(result_type)), "(", e, ".length())"), result_type, true);
+		break;
+	}
+
+	case OpBufferPointerEXT:
+	{
+		uint32_t type_id = ops[0];
+		uint32_t result_id = ops[1];
+		uint32_t ptr_id = ops[2];
+
+		auto *backing_variable = maybe_get_backing_variable(ptr_id);
+		if (!backing_variable)
+			SPIRV_CROSS_THROW("There is no backing variable for BufferPointerEXT.");
+
+		auto *chain_expr = maybe_get<SPIRExpression>(ptr_id);
+		if (!chain_expr || !chain_expr->access_chain)
+			SPIRV_CROSS_THROW("Expected to see access chain for BufferPointerEXT.");
+
+		auto e = to_expression(ptr_id);
+
+		// BufferPointerEXT can return a typed pointer, in which case we need to resolve the heap alias now.
+		auto &type = get<SPIRType>(type_id);
+		if (type.basetype == SPIRType::Struct)
+			e = join(to_buffer_pointer_name_prefix(result_id), e);
+
+		auto &expr = set<SPIRExpression>(result_id, std::move(e), type_id, true);
+		// There isn't any backing variable here. OpBufferPointerEXT is meant to be a memory declaration instruction.
+		expr.loaded_from = 0;
+		expr.access_chain = true;
+		expr.buffer_pointer = true;
+		expr.implied_read_expressions = chain_expr->implied_read_expressions;
+		expr.expression_dependencies = chain_expr->expression_dependencies;
+		expr.immutable = false;
+
+		// If the buffer pointer is marked non-writable, ignore alias tracking by flagging the expression as immutable.
+		for (auto &heap : descriptor_heap_types)
+		{
+			if (heap.buffer_pointer_id == result_id)
+			{
+				if (heap.nonwritable)
+					expr.immutable = true;
+				break;
+			}
+		}
+
+		if (!expr.immutable && ir.get_buffer_block_type_flags(get<SPIRType>(type_id)).get(DecorationNonWritable))
+			expr.immutable = true;
+
+		// Used for load-store tracking.
+		buffer_pointer_variables.push_back(result_id);
 		break;
 	}
 
@@ -12890,7 +13636,19 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		{
 			auto image_id = combined.global_image ? combined.image_id : VariableID(arg[combined.image_id]);
 			auto sampler_id = combined.global_sampler ? combined.sampler_id : VariableID(arg[combined.sampler_id]);
-			arglist.push_back(to_combined_image_sampler(image_id, sampler_id));
+			VariableID combined_id;
+			auto expr = to_combined_image_sampler(image_id, sampler_id, combined_id);
+
+			// Need to propagate this state to the shadow arguments.
+			// The current setup is far too messy to set this up properly during analysis.
+			if (comparison_ids.count(combined_id))
+			{
+				assert(callee.combined_parameters.size() == callee.shadow_arguments.size());
+				if (comparison_ids.insert(callee.shadow_arguments[&combined - callee.combined_parameters.data()].id).second)
+					force_recompile();
+			}
+
+			arglist.push_back(expr);
 		}
 
 		append_global_func_args(callee, length, arglist);
@@ -12926,6 +13684,12 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			for (uint32_t i = 0; i < length; i++)
 				register_read(id, arg[i], forward);
 
+			// A forwarded call also depends on whatever its arguments depend on, e.g. on a
+			// variable that an argument such as -x loaded, which may be stored to before the
+			// result is used.
+			for (uint32_t i = 0; i < length; i++)
+				inherit_expression_dependencies(id, arg[i]);
+
 			// If we're going to forward the temporary result,
 			// put dependencies on every variable that must not change.
 			if (forward)
@@ -12947,6 +13711,17 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		uint32_t id = ops[1];
 		const auto *const elems = &ops[2];
 		length -= 2;
+
+		auto abort_itr = abort_payloads.find(id);
+		if (abort_itr != abort_payloads.end())
+		{
+			// Special case. This composite should not be emitted as a struct in-code,
+			// but deferred to abortEXT() with unrolled arguments.
+			abort_itr->second.clear();
+			abort_itr->second.insert(abort_itr->second.end(), elems, elems + length);
+			emit_op(result_type, id, "invalid_abort_ext_expression_that_was_used_as_value", true);
+			break;
+		}
 
 		bool forward = true;
 		for (uint32_t i = 0; i < length; i++)
@@ -13058,7 +13833,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		// Make a copy, then use access chain to store the variable.
 		statement(declare_temporary(result_type, id), to_expression(vec), ";");
 		set<SPIRExpression>(id, to_name(id), result_type, true);
-		auto chain = access_chain_internal(id, &index, 1, 0, nullptr);
+		auto chain = access_chain_internal(id, &index, 1, 0, nullptr, nullptr);
 		statement(chain, " = ", to_unpacked_expression(comp), ";");
 		break;
 	}
@@ -13068,7 +13843,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		uint32_t result_type = ops[0];
 		uint32_t id = ops[1];
 
-		auto expr = access_chain_internal(ops[2], &ops[3], 1, 0, nullptr);
+		auto expr = access_chain_internal(ops[2], &ops[3], 1, 0, nullptr, nullptr);
 		emit_op(result_type, id, expr, should_forward(ops[2]));
 		inherit_expression_dependencies(id, ops[2]);
 		inherit_expression_dependencies(id, ops[3]);
@@ -13087,8 +13862,11 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		bool allow_base_expression = forced_temporaries.find(id) == end(forced_temporaries);
 
 		// Do not allow base expression for struct members. We risk doing "swizzle" optimizations in this case.
+		// Long vector or arrays are complex too.
 		auto &composite_type = expression_type(ops[2]);
-		bool composite_type_is_complex = composite_type.basetype == SPIRType::Struct || !composite_type.array.empty();
+		bool composite_type_is_complex = composite_type.basetype == SPIRType::Struct ||
+		                                 !composite_type.array.empty() ||
+		                                 composite_type.vecsize > 4;
 		if (composite_type_is_complex)
 			allow_base_expression = false;
 
@@ -13132,7 +13910,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			// from expression causing it to be forced to an actual temporary in GLSL.
 			auto expr = access_chain_internal(ops[2], &ops[3], length,
 			                                  ACCESS_CHAIN_INDEX_IS_LITERAL_BIT | ACCESS_CHAIN_CHAIN_ONLY_BIT |
-			                                  ACCESS_CHAIN_FORCE_COMPOSITE_BIT, &meta);
+			                                  ACCESS_CHAIN_FORCE_COMPOSITE_BIT, &meta, nullptr);
 			e = &emit_op(result_type, id, expr, true, should_suppress_usage_tracking(ops[2]));
 			inherit_expression_dependencies(id, ops[2]);
 			e->base_expression = ops[2];
@@ -13143,7 +13921,11 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		else
 		{
 			auto expr = access_chain_internal(ops[2], &ops[3], length,
-			                                  ACCESS_CHAIN_INDEX_IS_LITERAL_BIT | ACCESS_CHAIN_FORCE_COMPOSITE_BIT, &meta);
+			                                  ACCESS_CHAIN_INDEX_IS_LITERAL_BIT | ACCESS_CHAIN_FORCE_COMPOSITE_BIT,
+			                                  &meta, nullptr);
+
+			reroll_composite_insert_extract(expr, type, type, expression_type(ops[2]), &ops[3], length);
+
 			e = &emit_op(result_type, id, expr, should_forward(ops[2]), should_suppress_usage_tracking(ops[2]));
 			inherit_expression_dependencies(id, ops[2]);
 		}
@@ -13170,6 +13952,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		uint32_t composite = ops[3];
 		const auto *elems = &ops[4];
 		length -= 4;
+		auto &res_type = get<SPIRType>(result_type);
 
 		flush_variable_declaration(composite);
 
@@ -13197,7 +13980,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		else if (backend.requires_relaxed_precision_analysis &&
 		         has_decoration(composite, DecorationRelaxedPrecision) !=
 		         has_decoration(id, DecorationRelaxedPrecision) &&
-		         get<SPIRType>(result_type).basetype != SPIRType::Struct)
+		         res_type.basetype != SPIRType::Struct)
 		{
 			// Similarly, if precision does not match for input and output,
 			// we cannot alias them. If we write a composite into a relaxed precision
@@ -13211,8 +13994,13 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			if (!forced_temporaries.count(composite))
 				force_temporary_and_recompile(composite);
 
-			auto chain = access_chain_internal(composite, elems, length, ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, nullptr);
-			statement(chain, " = ", to_unpacked_expression(obj), ";");
+			auto chain = access_chain_internal(composite, elems, length, ACCESS_CHAIN_INDEX_IS_LITERAL_BIT,
+			                                   nullptr, nullptr);
+			auto expr = to_unpacked_expression(obj);
+
+			reroll_composite_insert_extract(expr, expression_type(obj), res_type, res_type, elems, length);
+
+			statement(chain, " = ", expr, ";");
 			set<SPIRExpression>(id, to_expression(composite), result_type, true);
 			invalid_expressions.insert(composite);
 			composite_insert_overwritten.insert(composite);
@@ -13230,8 +14018,12 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 				set<SPIRExpression>(id, to_name(id), result_type, true);
 			}
 
-			auto chain = access_chain_internal(id, elems, length, ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, nullptr);
-			statement(chain, " = ", to_unpacked_expression(obj), ";");
+			auto chain = access_chain_internal(id, elems, length, ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, nullptr, nullptr);
+			auto expr = to_unpacked_expression(obj);
+
+			reroll_composite_insert_extract(expr, expression_type(obj), res_type, res_type, elems, length);
+
+			statement(chain, " = ", expr, ";");
 		}
 
 		break;
@@ -13354,6 +14146,10 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 
 		// Cannot use swizzles with packed expressions, force shuffle path.
 		if (!shuffle && has_extended_decoration(vec0, SPIRVCrossDecorationPhysicalTypePacked))
+			shuffle = true;
+
+		// Long vector, force shuffle path since we cannot use swizzles.
+		if (type0.vecsize > 4)
 			shuffle = true;
 
 		string expr;
@@ -13845,6 +14641,10 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		auto id = ops[1];
 		auto &type = get<SPIRType>(result_type);
 
+		// SPIR-V doesn't short circuit, but HLLs started doing that.
+		// This messes with subgroup operations, etc.
+		flush_control_dependent_expressions(current_emitting_block->self);
+
 		if (type.vecsize > 1)
 			emit_unrolled_binary_op(result_type, id, ops[2], ops[3], "||", false, SPIRType::Unknown);
 		else
@@ -13858,6 +14658,10 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		auto result_type = ops[0];
 		auto id = ops[1];
 		auto &type = get<SPIRType>(result_type);
+
+		// SPIR-V doesn't short circuit, but HLLs started doing that at some point.
+		// This messes with subgroup operations, etc.
+		flush_control_dependent_expressions(current_emitting_block->self);
 
 		if (type.vecsize > 1)
 			emit_unrolled_binary_op(result_type, id, ops[2], ops[3], "&&", false, SPIRType::Unknown);
@@ -14250,6 +15054,85 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		break;
 	}
 
+	// SPV_INTEL_shader_integer_functions2
+	case OpUCountLeadingZerosINTEL:
+		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		emit_unary_func_op_cast(ops[0], ops[1], ops[2], "countLeadingZeros", uint_type, uint_type);
+		break;
+
+	case OpUCountTrailingZerosINTEL:
+		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		emit_unary_func_op_cast(ops[0], ops[1], ops[2], "countTrailingZeros", uint_type, uint_type);
+		break;
+
+	case OpAbsISubINTEL:
+	case OpAbsUSubINTEL:
+	{
+		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		string cast_op0, cast_op1;
+		auto input_type = opcode == OpAbsISubINTEL ? int_type : uint_type;
+		auto expected_type = binary_op_bitcast_helper(cast_op0, cast_op1, input_type, ops[2], ops[3], false);
+		expected_type.basetype = uint_type;
+		auto &out_type = get<SPIRType>(ops[0]);
+		auto expr = join("absoluteDifference(", cast_op0, ", ", cast_op1, ")");
+		if (out_type.basetype != uint_type)
+			expr = join(bitcast_glsl_op(out_type, expected_type), "(", expr, ")");
+		emit_op(ops[0], ops[1], expr, should_forward(ops[2]) && should_forward(ops[3]));
+		inherit_expression_dependencies(ops[1], ops[2]);
+		inherit_expression_dependencies(ops[1], ops[3]);
+		break;
+	}
+
+	case OpIAddSatINTEL:
+		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		GLSL_BFOP_CAST(addSaturate, int_type);
+		break;
+
+	case OpUAddSatINTEL:
+		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		GLSL_BFOP_CAST(addSaturate, uint_type);
+		break;
+
+	case OpIAverageINTEL:
+		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		GLSL_BFOP_CAST(average, int_type);
+		break;
+
+	case OpUAverageINTEL:
+		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		GLSL_BFOP_CAST(average, uint_type);
+		break;
+
+	case OpIAverageRoundedINTEL:
+		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		GLSL_BFOP_CAST(averageRounded, int_type);
+		break;
+
+	case OpUAverageRoundedINTEL:
+		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		GLSL_BFOP_CAST(averageRounded, uint_type);
+		break;
+
+	case OpISubSatINTEL:
+		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		GLSL_BFOP_CAST(subtractSaturate, int_type);
+		break;
+
+	case OpUSubSatINTEL:
+		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		GLSL_BFOP_CAST(subtractSaturate, uint_type);
+		break;
+
+	case OpIMul32x16INTEL:
+		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		GLSL_BFOP_CAST(multiply32x16, int_type);
+		break;
+
+	case OpUMul32x16INTEL:
+		require_extension_internal("GL_INTEL_shader_integer_functions2");
+		GLSL_BFOP_CAST(multiply32x16, uint_type);
+		break;
+
 	// Atomics
 	case OpAtomicExchange:
 	{
@@ -14524,7 +15407,7 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 			op = "textureQueryLod";
 
 		auto sampler_expr = to_expression(ops[2]);
-		if (has_decoration(ops[2], DecorationNonUniform))
+		if (is_descriptor_non_uniform(ops[2]))
 		{
 			if (maybe_get_backing_variable(ops[2]))
 				convert_non_uniform_expression(sampler_expr, ops[2]);
@@ -14799,23 +15682,28 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		break;
 	}
 
+	case OpUntypedImageTexelPointerEXT:
 	case OpImageTexelPointer:
 	{
+		bool untyped = opcode == OpUntypedImageTexelPointerEXT;
 		uint32_t result_type = ops[0];
 		uint32_t id = ops[1];
 
-		auto coord_expr = to_expression(ops[3]);
-		auto target_coord_type = expression_type(ops[3]);
-		target_coord_type.basetype = SPIRType::Int;
-		coord_expr = bitcast_expression(target_coord_type, expression_type(ops[3]).basetype, coord_expr);
+		uint32_t image_id = ops[untyped ? 3 : 2];
+		uint32_t coord_id = ops[untyped ? 4 : 3];
 
-		auto expr = join(to_expression(ops[2]), ", ", coord_expr);
+		auto coord_expr = to_expression(coord_id);
+		auto target_coord_type = expression_type(coord_id);
+		target_coord_type.basetype = SPIRType::Int;
+		coord_expr = bitcast_expression(target_coord_type, expression_type(coord_id).basetype, coord_expr);
+
+		auto expr = join(to_expression(image_id), ", ", coord_expr);
 		auto &e = set<SPIRExpression>(id, expr, result_type, true);
 
 		// When using the pointer, we need to know which variable it is actually loaded from.
-		auto *var = maybe_get_backing_variable(ops[2]);
+		auto *var = maybe_get_backing_variable(image_id);
 		e.loaded_from = var ? var->self : ID(0);
-		inherit_expression_dependencies(id, ops[3]);
+		inherit_expression_dependencies(id, coord_id);
 		break;
 	}
 
@@ -16073,9 +16961,67 @@ void CompilerGLSL::emit_instruction(const Instruction &instruction)
 		}
 		else
 		{
-			rhs = join(type_to_glsl(type), "(", to_expression(ops[2]), ")");
+			// HLSL needs to emit scalar-to-vector constructors as C-style type casts, e.g. `(float4)1.0` vs. `vec4(1.0)`.
+			if (!backend.use_constructor_splatting &&
+				type.vecsize > 1 && type.columns == 1 && is_scalar(get<SPIRType>(expression_type_id(ops[2]))))
+				rhs = join("(", type_to_glsl(type), ")", to_enclosed_expression(ops[2]));
+			else
+				rhs = join(type_to_glsl(type), "(", to_expression(ops[2]), ")");
 		}
 		emit_op(result_type, id, rhs, true);
+		break;
+	}
+
+	case OpSDot:
+	case OpUDot:
+	case OpSUDot:
+	case OpSDotAccSat:
+	case OpUDotAccSat:
+	case OpSUDotAccSat:
+	{
+		uint32_t result_type = ops[0];
+		uint32_t id = ops[1];
+
+		bool is_acc_sat = opcode == OpSDotAccSat || opcode == OpUDotAccSat || opcode == OpSUDotAccSat;
+
+		if (length == (is_acc_sat ? 6 : 5))
+		{
+			if (ops[length - 1] != PackedVectorFormatPackedVectorFormat4x8Bit)
+				SPIRV_CROSS_THROW("Only 4x8bit packing is supported.");
+		}
+
+		IntegerDotProduct idot = {};
+		idot.argument_type[0] = expression_type_id(ops[2]);
+		idot.argument_type[1] = expression_type_id(ops[3]);
+		idot.result_type = result_type;
+		idot.op = opcode;
+		add_integer_dot_product_polyfill(idot);
+
+		auto expr = join(integer_dot_product_entry_point(idot), "(", to_expression(ops[2]), ", ", to_expression(ops[3]));
+
+		if (is_acc_sat)
+		{
+			expr += ", ";
+			expr += to_expression(ops[4]);
+		}
+
+		if (expression_type(ops[2]).vecsize == 1)
+		{
+			expr += ", ";
+			expr += to_string(PackedVectorFormatPackedVectorFormat4x8Bit);
+		}
+
+		expr += ")";
+
+		bool forward = should_forward(ops[2]) && should_forward(ops[3]);
+		if (is_acc_sat && forward)
+			forward = should_forward(ops[4]);
+
+		emit_op(result_type, id, expr, forward);
+		inherit_expression_dependencies(id, ops[2]);
+		inherit_expression_dependencies(id, ops[3]);
+		if (is_acc_sat)
+			inherit_expression_dependencies(id, ops[4]);
 		break;
 	}
 
@@ -16174,10 +17120,11 @@ bool CompilerGLSL::is_non_native_row_major_matrix(uint32_t id)
 }
 
 // Checks whether the member is a row_major matrix that requires conversion before use
-bool CompilerGLSL::member_is_non_native_row_major_matrix(const SPIRType &type, uint32_t index)
+bool CompilerGLSL::member_is_non_native_row_major_matrix(const SPIRType &type, uint32_t index, bool is_layout_disabled)
 {
-	// Natively supported row-major matrices do not need to be converted.
-	if (backend.native_row_major_matrix && !is_legacy())
+	// Natively supported row-major matrices do not need to be converted,
+	// unless layout qualifiers are disabled, which is the case for Vulkan push_constant to OpenGL struct translation.
+	if (backend.native_row_major_matrix && !is_legacy() && !is_layout_disabled)
 		return false;
 
 	// Non-matrix or column-major matrix types do not need to be converted.
@@ -16213,7 +17160,11 @@ bool CompilerGLSL::member_is_packed_physical_type(const SPIRType &type, uint32_t
 string CompilerGLSL::convert_row_major_matrix(string exp_str, const SPIRType &exp_type, uint32_t /* physical_type_id */,
                                               bool /*is_packed*/, bool relaxed)
 {
+	if (is_pointer(exp_type))
+		SPIRV_CROSS_THROW("Cannot transpose a pointer type.");
+
 	strip_enclosed_expression(exp_str);
+
 	if (!is_matrix(exp_type))
 	{
 		auto column_index = exp_str.find_last_of('[');
@@ -16233,7 +17184,6 @@ string CompilerGLSL::convert_row_major_matrix(string exp_str, const SPIRType &ex
 			column_expr = column_expr.substr(end_deferred_index) +
 			              column_expr.substr(0, end_deferred_index);
 		}
-
 		auto transposed_expr = type_to_glsl_constructor(exp_type) + "(";
 
 		// Loading a column from a row-major matrix. Unroll the load.
@@ -16298,10 +17248,6 @@ void CompilerGLSL::emit_struct_member(const SPIRType &type, uint32_t member_type
 
 	statement(layout_for_member(type, index), qualifiers, qualifier, flags_to_qualifiers_glsl(membertype, 0, memberflags),
 	          variable_decl(membertype, to_member_name(type, index)), ";");
-}
-
-void CompilerGLSL::emit_struct_padding_target(const SPIRType &)
-{
 }
 
 string CompilerGLSL::flags_to_qualifiers_glsl(const SPIRType &type, uint32_t id, const Bitset &flags)
@@ -16813,7 +17759,7 @@ string CompilerGLSL::image_type_glsl(const SPIRType &type, uint32_t id, bool /*m
 
 	// "Shadow" state in GLSL only exists for samplers and combined image samplers.
 	if (((type.basetype == SPIRType::SampledImage) || (type.basetype == SPIRType::Sampler)) &&
-	    is_depth_image(type, id))
+	    is_depth_image(id))
 	{
 		res += "Shadow";
 
@@ -16947,11 +17893,17 @@ string CompilerGLSL::type_to_glsl(const SPIRType &type, uint32_t id)
 
 	if (type.op == OpTypeCooperativeVectorNV)
 	{
+		std::string component_type_str = type_to_glsl(get<SPIRType>(type.ext.coopVecNV.component_type_id));
+
+		// This is an alias of OpTypeVectorIdEXT. Without the NV capability it's a long vector.
+		bool coopvec_nv = std::find(ir.declared_capabilities.begin(), ir.declared_capabilities.end(),
+		                            CapabilityCooperativeVectorNV) != ir.declared_capabilities.end();
+		if (long_vector_enabled && !coopvec_nv)
+			return join("vector<", component_type_str, ", ", to_expression(type.ext.coopVecNV.component_count_id), ">");
+
 		require_extension_internal("GL_NV_cooperative_vector");
 		if (!options.vulkan_semantics)
 			SPIRV_CROSS_THROW("Cooperative vector NV only available in Vulkan.");
-
-		std::string component_type_str = type_to_glsl(get<SPIRType>(type.ext.coopVecNV.component_type_id));
 
 		return join("coopvecNV<", component_type_str, ", ", to_expression(type.ext.coopVecNV.component_count_id), ">");
 	}
@@ -17011,9 +17963,32 @@ string CompilerGLSL::type_to_glsl(const SPIRType &type, uint32_t id)
 		            to_expression(coop_type->ext.cooperative.columns_id), ", ", use, ">");
 	}
 
-	if (type.vecsize == 1 && type.columns == 1) // Scalar builtin
+	// Array types are resolved in type_to_array_glsl.
+	const auto *non_array_type = &type;
+	while (is_array(*non_array_type))
+		non_array_type = &get<SPIRType>(non_array_type->parent_type);
+
+	if (non_array_type->vecsize > 4 ||
+		(long_vector_enabled && non_array_type->vecsize == 1 && non_array_type->op == OpTypeVector))
 	{
-		switch (type.basetype)
+		// Long vector. It also supports "smol vector" of just 1 element.
+		// Be conservative when enabling long vector for single vector components.
+		// We're very sensitive to bugs here since SPIRV-Cross code assumes that vecsize == 1 is not a vector
+		// in many places and SPIRType's are sometimes synthesized on the stack without
+		// ensuring that op is overridden to the correct scalar Op type.
+		// This used to be enough, but not anymore.
+		// The test suite is clean of this assumption, but it's very likely that we missed some edge case in the wild.
+		if (!options.vulkan_semantics)
+			SPIRV_CROSS_THROW("Long vector requires Vulkan semantics.");
+
+		// We might have a local override in terms of sign. Ensure the top-level basetype wins.
+		auto parent_type = get<SPIRType>(non_array_type->parent_type);
+		parent_type.basetype = non_array_type->basetype;
+		return join("vector<", type_to_glsl(parent_type), ", ", non_array_type->vecsize, ">");
+	}
+	else if (non_array_type->vecsize == 1 && non_array_type->columns == 1) // Scalar builtin
+	{
+		switch (non_array_type->basetype)
 		{
 		case SPIRType::Boolean:
 			return "bool";
@@ -17060,69 +18035,69 @@ string CompilerGLSL::type_to_glsl(const SPIRType &type, uint32_t id)
 			return "???";
 		}
 	}
-	else if (type.vecsize > 1 && type.columns == 1) // Vector builtin
+	else if (non_array_type->vecsize > 1 && non_array_type->columns == 1) // Vector builtin
 	{
-		switch (type.basetype)
+		switch (non_array_type->basetype)
 		{
 		case SPIRType::Boolean:
-			return join("bvec", type.vecsize);
+			return join("bvec", non_array_type->vecsize);
 		case SPIRType::SByte:
-			return join("i8vec", type.vecsize);
+			return join("i8vec", non_array_type->vecsize);
 		case SPIRType::UByte:
-			return join("u8vec", type.vecsize);
+			return join("u8vec", non_array_type->vecsize);
 		case SPIRType::Short:
-			return join("i16vec", type.vecsize);
+			return join("i16vec", non_array_type->vecsize);
 		case SPIRType::UShort:
-			return join("u16vec", type.vecsize);
+			return join("u16vec", non_array_type->vecsize);
 		case SPIRType::Int:
-			return join("ivec", type.vecsize);
+			return join("ivec", non_array_type->vecsize);
 		case SPIRType::UInt:
-			return join("uvec", type.vecsize);
+			return join("uvec", non_array_type->vecsize);
 		case SPIRType::Half:
-			return join("f16vec", type.vecsize);
+			return join("f16vec", non_array_type->vecsize);
 		case SPIRType::BFloat16:
 			if (!options.vulkan_semantics)
 				SPIRV_CROSS_THROW("bfloat16 requires Vulkan semantics.");
 			require_extension_internal("GL_EXT_bfloat16");
-			return join("bf16vec", type.vecsize);
+			return join("bf16vec", non_array_type->vecsize);
 		case SPIRType::FloatE4M3:
 			if (!options.vulkan_semantics)
 				SPIRV_CROSS_THROW("floate4m3_t requires Vulkan semantics.");
 			require_extension_internal("GL_EXT_float_e4m3");
-			return join("fe4m3vec", type.vecsize);
+			return join("fe4m3vec", non_array_type->vecsize);
 		case SPIRType::FloatE5M2:
 			if (!options.vulkan_semantics)
 				SPIRV_CROSS_THROW("floate5m2_t requires Vulkan semantics.");
 			require_extension_internal("GL_EXT_float_e5m2");
-			return join("fe5m2vec", type.vecsize);
+			return join("fe5m2vec", non_array_type->vecsize);
 		case SPIRType::Float:
-			return join("vec", type.vecsize);
+			return join("vec", non_array_type->vecsize);
 		case SPIRType::Double:
-			return join("dvec", type.vecsize);
+			return join("dvec", non_array_type->vecsize);
 		case SPIRType::Int64:
-			return join("i64vec", type.vecsize);
+			return join("i64vec", non_array_type->vecsize);
 		case SPIRType::UInt64:
-			return join("u64vec", type.vecsize);
+			return join("u64vec", non_array_type->vecsize);
 		default:
 			return "???";
 		}
 	}
-	else if (type.vecsize == type.columns) // Simple Matrix builtin
+	else if (non_array_type->vecsize == non_array_type->columns) // Simple Matrix builtin
 	{
-		switch (type.basetype)
+		switch (non_array_type->basetype)
 		{
 		case SPIRType::Boolean:
-			return join("bmat", type.vecsize);
+			return join("bmat", non_array_type->vecsize);
 		case SPIRType::Int:
-			return join("imat", type.vecsize);
+			return join("imat", non_array_type->vecsize);
 		case SPIRType::UInt:
-			return join("umat", type.vecsize);
+			return join("umat", non_array_type->vecsize);
 		case SPIRType::Half:
-			return join("f16mat", type.vecsize);
+			return join("f16mat", non_array_type->vecsize);
 		case SPIRType::Float:
-			return join("mat", type.vecsize);
+			return join("mat", non_array_type->vecsize);
 		case SPIRType::Double:
-			return join("dmat", type.vecsize);
+			return join("dmat", non_array_type->vecsize);
 		// Matrix types not supported for int64/uint64.
 		default:
 			return "???";
@@ -17130,20 +18105,20 @@ string CompilerGLSL::type_to_glsl(const SPIRType &type, uint32_t id)
 	}
 	else
 	{
-		switch (type.basetype)
+		switch (non_array_type->basetype)
 		{
 		case SPIRType::Boolean:
-			return join("bmat", type.columns, "x", type.vecsize);
+			return join("bmat", non_array_type->columns, "x", non_array_type->vecsize);
 		case SPIRType::Int:
-			return join("imat", type.columns, "x", type.vecsize);
+			return join("imat", non_array_type->columns, "x", non_array_type->vecsize);
 		case SPIRType::UInt:
-			return join("umat", type.columns, "x", type.vecsize);
+			return join("umat", non_array_type->columns, "x", non_array_type->vecsize);
 		case SPIRType::Half:
-			return join("f16mat", type.columns, "x", type.vecsize);
+			return join("f16mat", non_array_type->columns, "x", non_array_type->vecsize);
 		case SPIRType::Float:
-			return join("mat", type.columns, "x", type.vecsize);
+			return join("mat", non_array_type->columns, "x", non_array_type->vecsize);
 		case SPIRType::Double:
-			return join("dmat", type.columns, "x", type.vecsize);
+			return join("dmat", non_array_type->columns, "x", non_array_type->vecsize);
 		// Matrix types not supported for int64/uint64.
 		default:
 			return "???";
@@ -17322,7 +18297,12 @@ void CompilerGLSL::add_function_overload(const SPIRFunction &func)
 
 void CompilerGLSL::emit_function_prototype(SPIRFunction &func, const Bitset &return_flags)
 {
-	if (func.self != ir.default_entry_point)
+	// In library mode default_entry_point points at the first exported
+	// function; treat every export as a normal function rather than as the
+	// shader's entry point.
+	const bool is_entry_point = !ir.is_library_module && func.self == ir.default_entry_point;
+
+	if (!is_entry_point)
 		add_function_overload(func);
 
 	// Avoid shadow declarations.
@@ -17330,18 +18310,22 @@ void CompilerGLSL::emit_function_prototype(SPIRFunction &func, const Bitset &ret
 
 	string decl;
 
+	decl += construct_function_attributes(func, is_entry_point);
+
 	auto &type = get<SPIRType>(func.return_type);
 	decl += flags_to_qualifiers_glsl(type, 0, return_flags);
 	decl += type_to_glsl(type);
 	decl += type_to_array_glsl(type, 0);
 	decl += " ";
 
-	if (func.self == ir.default_entry_point)
+	if (is_entry_point)
 	{
 		// If we need complex fallback in GLSL, we just wrap main() in a function
 		// and interlock the entire shader ...
 		if (interlocked_is_complex)
 			decl += "spvMainInterlockedBody";
+		else if (options.use_entry_point_name)
+			decl += get_entry_point().name;
 		else
 			decl += "main";
 
@@ -17624,7 +18608,7 @@ void CompilerGLSL::flush_phi(BlockID from, BlockID to)
 				else
 					rhs = to_pointer_expression(phi.local_variable);
 
-				if (!optimize_read_modify_write(get<SPIRType>(var.basetype), lhs, rhs))
+				if (!optimize_read_modify_write(get<SPIRType>(var.basetype), lhs, rhs, phi.function_variable))
 					statement(lhs, " = ", rhs, ";");
 			}
 
@@ -17788,7 +18772,7 @@ void CompilerGLSL::branch(BlockID from, uint32_t cond, BlockID true_block, Block
 
 	if (true_block_needs_code)
 	{
-		statement("if (", to_expression(cond), ")");
+		statement("if (", to_condition_expression(cond), ")");
 		begin_scope();
 		branch(from, true_block);
 		end_scope();
@@ -17859,6 +18843,7 @@ string CompilerGLSL::emit_continue_block(uint32_t continue_block, bool follow_tr
 
 	// Restore old pointer.
 	redirect_statement = old;
+	continue_block_statement_count = uint32_t(statements.size());
 
 	// Somewhat ugly, strip off the last ';' since we use ',' instead.
 	// Ideally, we should select this behavior in statement().
@@ -17872,13 +18857,35 @@ string CompilerGLSL::emit_continue_block(uint32_t continue_block, bool follow_tr
 	return merge(statements);
 }
 
+// Loop variable with OpUndef init: zero-init instead of leaving uninitialized (FXC X4555/X4000).
+std::string CompilerGLSL::undef_loop_variable_initializer_suffix(const SPIRVariable &var)
+{
+	if (!backend.requires_phi_undef_zero_init)
+		return "";
+
+	uint32_t expr = var.static_expression;
+	if (expr == 0 || ir.ids[expr].get_type() != TypeUndef)
+		return "";
+
+	auto &type = get<SPIRType>(var.basetype);
+	if (!type_can_zero_initialize(type))
+		return "";
+
+	// variable_decl() already emits the zero initializer for an OpUndef loop variable
+	// in this mode; adding a second one here would produce "x = 0 = 0".
+	if (var.loop_variable && options.force_zero_initialized_variables)
+		return "";
+
+	return join(" = ", to_zero_initialized_expression(var.basetype));
+}
+
 void CompilerGLSL::emit_while_loop_initializers(const SPIRBlock &block)
 {
 	// While loops do not take initializers, so declare all of them outside.
 	for (auto &loop_var : block.loop_variables)
 	{
 		auto &var = get<SPIRVariable>(loop_var);
-		statement(variable_decl(var), ";");
+		statement(variable_decl(var), undef_loop_variable_initializer_suffix(var), ";");
 	}
 }
 
@@ -17907,10 +18914,14 @@ string CompilerGLSL::emit_for_loop_initializers(const SPIRBlock &block)
 	{
 		return variable_decl(get<SPIRVariable>(block.loop_variables.front()));
 	}
-	else if (!same_types || missing_initializers == uint32_t(block.loop_variables.size()))
+	else if (!same_types || missing_initializers == uint32_t(block.loop_variables.size()) ||
+	         (!control_flow.support_complex_for_loop && block.loop_variables.size() - missing_initializers > 1))
 	{
 		for (auto &loop_var : block.loop_variables)
-			statement(variable_decl(get<SPIRVariable>(loop_var)), ";");
+		{
+			auto &var = get<SPIRVariable>(loop_var);
+			statement(variable_decl(var), undef_loop_variable_initializer_suffix(var), ";");
+		}
 		return "";
 	}
 	else
@@ -17921,10 +18932,11 @@ string CompilerGLSL::emit_for_loop_initializers(const SPIRBlock &block)
 
 		for (auto &loop_var : block.loop_variables)
 		{
-			uint32_t static_expr = get<SPIRVariable>(loop_var).static_expression;
+			auto &var_for_undef = get<SPIRVariable>(loop_var);
+			uint32_t static_expr = var_for_undef.static_expression;
 			if (static_expr == 0 || ir.ids[static_expr].get_type() == TypeUndef)
 			{
-				statement(variable_decl(get<SPIRVariable>(loop_var)), ";");
+				statement(variable_decl(var_for_undef), undef_loop_variable_initializer_suffix(var_for_undef), ";");
 			}
 			else
 			{
@@ -18022,7 +19034,7 @@ bool CompilerGLSL::attempt_emit_loop_header(SPIRBlock &block, SPIRBlock::Method 
 				// Important that we do this in this order because
 				// emitting the continue block can invalidate the condition expression.
 				auto initializer = emit_for_loop_initializers(block);
-				auto condition = to_expression(block.condition);
+				auto condition = to_condition_expression(block.condition);
 
 				// Condition might have to be inverted.
 				if (execution_is_noop(get<SPIRBlock>(block.true_block), get<SPIRBlock>(block.merge_block)))
@@ -18032,6 +19044,13 @@ bool CompilerGLSL::attempt_emit_loop_header(SPIRBlock &block, SPIRBlock::Method 
 				if (method != SPIRBlock::MergeToSelectContinueForLoop)
 				{
 					auto continue_block = emit_continue_block(block.continue_block, false, false);
+					if (!control_flow.support_complex_for_loop && continue_block_statement_count > 1)
+					{
+						block.disable_block_optimization = true;
+						force_recompile();
+						begin_scope(); // We'll see an end_scope() later.
+						return false;
+					}
 					statement("for (", initializer, "; ", condition, "; ", continue_block, ")");
 				}
 				else
@@ -18046,7 +19065,7 @@ bool CompilerGLSL::attempt_emit_loop_header(SPIRBlock &block, SPIRBlock::Method 
 				emit_while_loop_initializers(block);
 				emit_block_hints(block);
 
-				auto condition = to_expression(block.condition);
+				auto condition = to_condition_expression(block.condition);
 				// Condition might have to be inverted.
 				if (execution_is_noop(get<SPIRBlock>(block.true_block), get<SPIRBlock>(block.merge_block)))
 					condition = join("!", enclose_expression(condition));
@@ -18069,6 +19088,10 @@ bool CompilerGLSL::attempt_emit_loop_header(SPIRBlock &block, SPIRBlock::Method 
 		{
 			block.disable_block_optimization = true;
 			force_recompile();
+			// We're skipping the emission of the continue block, so this is kinda redundant.
+			// However, it's important that we run the codegen part, since we might need to do fixups for a future pass.
+			// This avoids a potentially "unbounded" number of recompilation chains.
+			emit_continue_block(block.continue_block, true, true);
 			begin_scope(); // We'll see an end_scope() later.
 			return false;
 		}
@@ -18103,7 +19126,7 @@ bool CompilerGLSL::attempt_emit_loop_header(SPIRBlock &block, SPIRBlock::Method 
 				// Important that we do this in this order because
 				// emitting the continue block can invalidate the condition expression.
 				auto initializer = emit_for_loop_initializers(block);
-				auto condition = to_expression(child.condition);
+				auto condition = to_condition_expression(child.condition);
 
 				// Condition might have to be inverted.
 				if (execution_is_noop(get<SPIRBlock>(child.true_block), get<SPIRBlock>(block.merge_block)))
@@ -18113,6 +19136,13 @@ bool CompilerGLSL::attempt_emit_loop_header(SPIRBlock &block, SPIRBlock::Method 
 				}
 
 				auto continue_block = emit_continue_block(block.continue_block, false, false);
+				if (!control_flow.support_complex_for_loop && continue_block_statement_count > 1)
+				{
+					block.disable_block_optimization = true;
+					force_recompile();
+					begin_scope(); // We'll see an end_scope() later.
+					return false;
+				}
 				emit_block_hints(block);
 				statement("for (", initializer, "; ", condition, "; ", continue_block, ")");
 				break;
@@ -18123,7 +19153,7 @@ bool CompilerGLSL::attempt_emit_loop_header(SPIRBlock &block, SPIRBlock::Method 
 				emit_while_loop_initializers(block);
 				emit_block_hints(block);
 
-				auto condition = to_expression(child.condition);
+				auto condition = to_condition_expression(child.condition);
 				// Condition might have to be inverted.
 				if (execution_is_noop(get<SPIRBlock>(child.true_block), get<SPIRBlock>(block.merge_block)))
 				{
@@ -18178,7 +19208,11 @@ void CompilerGLSL::emit_hoisted_temporaries(SmallVector<pair<TypeID, ID>> &tempo
 		// There are some rare scenarios where we are asked to declare pointer types as hoisted temporaries.
 		// This should be ignored unless we're doing actual variable pointers and backend supports it.
 		// Access chains cannot normally be lowered to temporaries in GLSL and HLSL.
-		if (type.pointer && !backend.native_pointers)
+		if (type.pointer && (!backend.native_pointers || type_is_opaque_value(get_pointee_type(type))))
+			continue;
+
+		// Anything involving opaque objects cannot be lowered to temporaries ever.
+		if (type_is_opaque_value(type))
 			continue;
 
 		add_local_variable_name(tmp.second);
@@ -18348,7 +19382,7 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 		// for (;;) { create-temporary; break; } consume-temporary;
 		// so force-declare temporaries here.
 		emit_hoisted_temporaries(block.potential_declare_temporary);
-		statement("do");
+		statement(control_flow.support_do_while ? "do" : control_flow.infinite_loop_header);
 		begin_scope();
 
 		emit_block_instructions(block);
@@ -18369,7 +19403,7 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 		// so force-declare temporaries here.
 		emit_hoisted_temporaries(block.potential_declare_temporary);
 		emit_block_hints(block);
-		statement("for (;;)");
+		statement(control_flow.infinite_loop_header);
 		begin_scope();
 
 		emit_block_instructions(block);
@@ -18480,7 +19514,11 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 		current_emitting_switch_stack.push_back(&block);
 
 		if (block.need_ladder_break)
-			statement("bool _", block.self, "_ladder_break = false;");
+		{
+			SPIRType bool_type { OpTypeBool };
+			bool_type.basetype = SPIRType::Boolean;
+			statement(variable_decl(bool_type, join("_", block.self, "_ladder_break")), " = false;");
+		}
 
 		// Find all unique case constructs.
 		unordered_map<uint32_t, SmallVector<uint64_t>> case_constructs;
@@ -18651,8 +19689,15 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 					statement("for (int spvDummy", counter, " = 0; spvDummy", counter, " < 1; spvDummy", counter,
 					          "++)");
 				}
-				else
+				else if (control_flow.support_do_while)
 					statement("do");
+				else
+				{
+					// Emulate do { } while(false) with a switch with only a default label.
+					statement("switch (0)");
+					begin_scope();
+					statement("default:");
+				}
 			}
 			else
 			{
@@ -18661,6 +19706,8 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 			}
 			begin_scope();
 		}
+
+		bool emitted_default_label = false;
 
 		for (size_t i = 0; i < num_blocks; i++)
 		{
@@ -18676,6 +19723,7 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 						statement("else");
 					else
 						statement("default:");
+					emitted_default_label = true;
 				}
 			}
 			else
@@ -18684,6 +19732,13 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 				{
 					statement((i ? "else " : ""), "if (", to_legacy_case_label(block.condition, literals, label_suffix),
 					          ")");
+				}
+				else if (control_flow.merge_case_labels)
+				{
+					SmallVector<string> labels;
+					for (auto &case_literal : literals)
+						labels.push_back(join(to_case_label(case_literal, type.width, unsigned_case), label_suffix));
+					statement("case ", merge(labels), ":");
 				}
 				else
 				{
@@ -18727,15 +19782,31 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 		bool need_fallthrough_block = block.default_block == block.next_block || !literals_to_merge.empty();
 		if (!collapsed_switch && ((header_merge_requires_phi && need_fallthrough_block) || !literals_to_merge.empty()))
 		{
-			for (auto &case_literal : literals_to_merge)
-				statement("case ", to_case_label(case_literal, type.width, unsigned_case), label_suffix, ":");
-
-			if (block.default_block == block.next_block)
+			if (control_flow.merge_case_labels)
 			{
-				if (is_legacy())
-					statement("else");
-				else
-					statement("default:");
+				SmallVector<string> labels;
+				for (auto &case_literal : literals_to_merge)
+					labels.push_back(join(to_case_label(case_literal, type.width, unsigned_case), label_suffix));
+				if (block.default_block == block.next_block)
+				{
+					labels.push_back("default");
+					emitted_default_label = true;
+				}
+				statement("case ", merge(labels), ":");
+			}
+			else
+			{
+				for (auto &case_literal : literals_to_merge)
+					statement("case ", to_case_label(case_literal, type.width, unsigned_case), label_suffix, ":");
+
+				if (block.default_block == block.next_block)
+				{
+					if (is_legacy())
+						statement("else");
+					else
+						statement("default:");
+					emitted_default_label = true;
+				}
 			}
 
 			begin_scope();
@@ -18744,10 +19815,27 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 			end_scope();
 		}
 
+		if (!collapsed_switch && !block_like_switch && !is_legacy() && control_flow.switch_requires_default &&
+		    !emitted_default_label)
+		{
+			statement("default:");
+			begin_scope();
+			statement("break;");
+			end_scope();
+		}
+
 		if (!collapsed_switch)
 		{
 			if ((block_like_switch || is_legacy()) && !is_legacy_es())
-				end_scope_decl("while(false)");
+			{
+				if (block_like_switch && !is_legacy() && !control_flow.support_do_while)
+				{
+					end_scope();
+					end_scope();
+				}
+				else
+					end_scope_decl("while(false)");
+			}
 			else
 				end_scope();
 		}
@@ -18861,7 +19949,7 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 			id = cfg.get_immediate_dominator(id);
 		}
 
-		if (inner_dominator_is_switch)
+		if (inner_dominator_is_switch && control_flow.unreachable_requires_switch_break)
 			statement("break; // unreachable workaround");
 
 		emit_next_block = false;
@@ -18879,6 +19967,39 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 	case SPIRBlock::EmitMeshTasks:
 		emit_mesh_tasks(block);
 		break;
+
+	case SPIRBlock::ShaderAbort:
+	{
+		SmallVector<string> arguments;
+		auto &varargs = abort_payloads[block.shader_abort.payload];
+		if (varargs.empty())
+			statement("abortEXT(\"empty-abort\");");
+		else
+		{
+			bool known_encoding = false;
+			if (const auto *c = maybe_get<SPIRConstantData>(varargs.front()))
+			{
+				auto &type = get<SPIRType>(c->type_id);
+				if ((type.basetype == SPIRType::UByte || type.basetype == SPIRType::SByte) && is_array(type))
+				{
+					// We just have to YOLO and assume this is a string.
+					// It technically doesn't have to be, but realistically, it will be for any use case we care about.
+					arguments.push_back(join("\"", extract_string(c->words.data(), c->words.size()), "\""));
+
+					// TODO: Do we check for ASCII or valid UTF-8 encoding here? Probably overkill.
+					for (size_t i = 1, n = varargs.size(); i < n; i++)
+						arguments.push_back(to_expression(varargs[i]));
+
+					statement("abortEXT(", merge(arguments), ");");
+					known_encoding = true;
+				}
+			}
+
+			if (!known_encoding)
+				statement("abortEXT(\"unknown-encoding-of-abort\");");
+		}
+		break;
+	}
 
 	default:
 		SPIRV_CROSS_THROW("Unimplemented block terminator.");
@@ -18954,7 +20075,16 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 			if (!positive_test)
 				condition = join("!", enclose_expression(condition));
 
-			end_scope_decl(join("while (", condition, ")"));
+			if (control_flow.support_do_while)
+				end_scope_decl(join("while (", condition, ")"));
+			else
+			{
+				statement("continuing");
+				begin_scope();
+				statement("break if !", enclose_expression(condition), ";");
+				end_scope();
+				end_scope();
+			}
 		}
 		else
 			end_scope();
@@ -19300,16 +20430,28 @@ void CompilerGLSL::convert_non_uniform_expression(string &expr, uint32_t ptr_id)
 		return;
 
 	auto *var = maybe_get_backing_variable(ptr_id);
-	if (!var)
+	auto *buffer_pointer = maybe_get_backing_buffer_pointer(ptr_id);
+	if (!var && !buffer_pointer)
 		return;
 
-	if (var->storage != StorageClassUniformConstant &&
+	if (!buffer_pointer &&
+		var->storage != StorageClassUniformConstant &&
 	    var->storage != StorageClassStorageBuffer &&
 	    var->storage != StorageClassUniform)
 		return;
 
-	auto &backing_type = get<SPIRType>(var->basetype);
-	if (backing_type.array.empty())
+	auto &backing_type = get<SPIRType>(var ? var->basetype : buffer_pointer->expression_type);
+
+	bool descriptor_heap = false;
+	if (var)
+	{
+		auto builtin = BuiltIn(get_decoration(var->self, DecorationBuiltIn));
+		descriptor_heap = builtin == BuiltInResourceHeapEXT || builtin == BuiltInSamplerHeapEXT;
+	}
+	else if (buffer_pointer)
+		descriptor_heap = true;
+
+	if (!descriptor_heap && backing_type.array.empty())
 		return;
 
 	// If we get here, we know we're accessing an arrayed resource which
@@ -19396,6 +20538,7 @@ void CompilerGLSL::reset_name_caches()
 	block_output_names.clear();
 	block_ubo_names.clear();
 	block_ssbo_names.clear();
+	block_shared_mem_names.clear();
 	block_names.clear();
 	function_overloads.clear();
 }
@@ -19566,7 +20709,11 @@ void CompilerGLSL::emit_copy_logical_type(uint32_t lhs_id, uint32_t lhs_type_id,
 	auto &lhs_type = get<SPIRType>(lhs_type_id);
 	auto &rhs_type = get<SPIRType>(rhs_type_id);
 
-	if (!lhs_type.array.empty())
+	// Copy physical pointers as values. Following them could loop forever
+	// when a struct points back to itself.
+	bool is_pointer = is_physical_pointer(lhs_type);
+
+	if (!lhs_type.array.empty() && !is_pointer)
 	{
 		// Could use a loop here to support specialization constants, but it gets rather complicated with nested array types,
 		// and this is a rather obscure opcode anyways, keep it simple unless we are forced to.
@@ -19579,7 +20726,7 @@ void CompilerGLSL::emit_copy_logical_type(uint32_t lhs_id, uint32_t lhs_type_id,
 			emit_copy_logical_type(lhs_id, lhs_type.parent_type, rhs_id, rhs_type.parent_type, chain);
 		}
 	}
-	else if (lhs_type.basetype == SPIRType::Struct)
+	else if (lhs_type.basetype == SPIRType::Struct && !is_pointer)
 	{
 		chain.push_back(0);
 		uint32_t member_count = uint32_t(lhs_type.member_types.size());
@@ -19598,9 +20745,9 @@ void CompilerGLSL::emit_copy_logical_type(uint32_t lhs_id, uint32_t lhs_type_id,
 
 		AccessChainMeta lhs_meta, rhs_meta;
 		auto lhs = access_chain_internal(lhs_id, chain.data(), uint32_t(chain.size()),
-		                                 ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, &lhs_meta);
+		                                 ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, &lhs_meta, nullptr);
 		auto rhs = access_chain_internal(rhs_id, chain.data(), uint32_t(chain.size()),
-		                                 ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, &rhs_meta);
+		                                 ACCESS_CHAIN_INDEX_IS_LITERAL_BIT, &rhs_meta, nullptr);
 
 		uint32_t id = ir.increase_bound_by(2);
 		lhs_id = id;
@@ -19609,6 +20756,9 @@ void CompilerGLSL::emit_copy_logical_type(uint32_t lhs_id, uint32_t lhs_type_id,
 		{
 			auto &lhs_expr = set<SPIRExpression>(lhs_id, std::move(lhs), lhs_type_id, true);
 			lhs_expr.need_transpose = lhs_meta.need_transpose;
+			// The LHS names a member of the destination. Mark it as an access chain so that
+			// a physical pointer member is assigned as a value instead of being stored through.
+			lhs_expr.access_chain = true;
 
 			if (lhs_meta.storage_is_packed)
 				set_extended_decoration(lhs_id, SPIRVCrossDecorationPhysicalTypePacked);
@@ -19705,7 +20855,7 @@ void CompilerGLSL::emit_inout_fragment_outputs_copy_to_subpass_inputs()
 
 bool CompilerGLSL::variable_is_depth_or_compare(VariableID id) const
 {
-	return is_depth_image(get<SPIRType>(get<SPIRVariable>(id).basetype), id);
+	return is_depth_image(id);
 }
 
 const char *CompilerGLSL::ShaderSubgroupSupportHelper::get_extension_name(Candidate c)
@@ -20289,4 +21439,175 @@ bool CompilerGLSL::has_legacy_nocontract(uint32_t result_type, uint32_t id) cons
 	                      FPFastMathModeAllowTransformMask |
 	                      FPFastMathModeAllowReassocMask;
 	return (get_fp_fast_math_flags_for_op(result_type, id) & fp_flags) != fp_flags;
+}
+
+void CompilerGLSL::remap_descriptor_heap(ResourceType type, uint32_t desc_set, uint32_t binding, Dim dim)
+{
+	for (auto &mapping : descriptor_heap_mappings)
+	{
+		if (mapping.type == type)
+		{
+			mapping.desc_set = desc_set;
+			mapping.binding = binding;
+			mapping.dim = dim;
+			return;
+		}
+	}
+
+	descriptor_heap_mappings.push_back({ type, desc_set, binding, dim });
+}
+
+bool CompilerGLSL::is_descriptor_non_uniform(uint32_t id) const
+{
+	if (has_decoration(id, DecorationNonUniform))
+		return true;
+
+	// Only infer nonuniform for descriptors.
+	auto &type = expression_type(id);
+
+	if (is_pointer(type))
+	{
+		if (type.storage != StorageClassUniform && type.storage != StorageClassStorageBuffer &&
+			type.storage != StorageClassUniformConstant && type.storage != StorageClassImage)
+			return false;
+	}
+	else if (!type_is_opaque_value(type))
+	{
+		return false;
+	}
+
+	if (descriptor_heap_mappings.empty())
+		return false;
+
+	if (has_decoration(id, DecorationUniform))
+		return false;
+
+	if (std::find(ir.declared_capabilities.begin(), ir.declared_capabilities.end(),
+		CapabilityDescriptorHeapEXT) == ir.declared_capabilities.end())
+		return false;
+
+	// Definitely not.
+	if (maybe_get<SPIRConstant>(id) || maybe_get<SPIRConstantOp>(id))
+		return false;
+
+	// DescriptorHeapEXT requires that nonuniformEXT is implied,
+	// but if we're remapping to legacy set/binding model, glslang will not emit the cap in cross compiled source,
+	// so we have to enforce it. We don't have compiler-infra to deduce subgroup uniformity statically,
+	// so just slap it on everything. Compilers generally figure this stuff out.
+	return true;
+}
+
+std::string CompilerGLSL::to_descriptor_heap_layout(const SPIRType &type, StorageClass storage) const
+{
+	auto resource = ResourceTypeUnknown;
+	Dim dim = DimMax;
+
+	switch (type.basetype)
+	{
+	case SPIRType::Sampler:
+		resource = ResourceTypeSeparateSamplers;
+		break;
+
+	case SPIRType::Image:
+		dim = type.image.dim == DimBuffer ? DimBuffer : Dim2D;
+		resource = type.image.sampled == 2 ? ResourceTypeStorageImage : ResourceTypeSeparateImage;
+		break;
+
+	case SPIRType::SampledImage:
+		resource = ResourceTypeSampledImage;
+		break;
+
+	case SPIRType::AccelerationStructure:
+		resource = ResourceTypeAccelerationStructure;
+		break;
+
+	case SPIRType::AtomicCounter:
+		resource = ResourceTypeAtomicCounter;
+		break;
+
+	case SPIRType::Struct:
+	{
+		bool ssbo = storage == StorageClassStorageBuffer || has_decoration(type.self, DecorationBufferBlock);
+		resource = ssbo ? ResourceTypeStorageBuffer : ResourceTypeUniformBuffer;
+		break;
+	}
+
+	default:
+		break;
+	}
+
+	for (auto &mapping : descriptor_heap_mappings)
+	{
+		if (mapping.type == resource)
+		{
+			bool has_match = false;
+
+			if (type.basetype == SPIRType::Image)
+			{
+				if (dim == DimBuffer && (mapping.dim == DimMax || mapping.dim == DimBuffer))
+					has_match = true;
+				if (dim != DimBuffer && mapping.dim != DimBuffer)
+					has_match = true;
+			}
+			else
+			{
+				has_match = true;
+			}
+
+			if (has_match)
+				return join("set = ", mapping.desc_set, ", binding = ", mapping.binding);
+		}
+	}
+
+	// Fallback to unknown mapping.
+	for (auto &mapping : descriptor_heap_mappings)
+		if (mapping.type == ResourceTypeUnknown)
+			return join("set = ", mapping.desc_set, ", binding = ", mapping.binding);
+
+	return "descriptor_heap";
+}
+
+string CompilerGLSL::construct_function_attributes(const SPIRFunction &func, bool is_entry_point)
+{
+	string function_attributes;
+
+	const auto add_attribute = [](string &attributes, const string &name) -> void
+	{
+		attributes += attributes.empty() ? "[[" : ", ";
+		attributes += name;
+	};
+
+	if (is_entry_point)
+	{
+		auto &execution = get_entry_point();
+		if (execution.flags.get(ExecutionModeSubgroupUniformControlFlowKHR))
+		{
+			require_extension_internal("GL_EXT_subgroup_uniform_control_flow");
+			add_attribute(function_attributes, "subgroup_uniform_control_flow");
+		}
+		if (execution.flags.get(ExecutionModeMaximallyReconvergesKHR))
+		{
+			require_extension_internal("GL_EXT_maximal_reconvergence");
+			add_attribute(function_attributes, "maximally_reconverges");
+		}
+	}
+	else
+	{
+		if (func.function_control & FunctionControlDontInlineMask)
+		{
+			require_extension_internal("GL_EXT_function_control_attributes");
+			function_attributes += "SPIRV_CROSS_NOINLINE\n";
+		}
+		else if (func.function_control & FunctionControlInlineMask)
+		{
+			require_extension_internal("GL_EXT_function_control_attributes");
+			function_attributes += "SPIRV_CROSS_INLINE\n";
+		}
+		return function_attributes;
+	}
+
+	if (!function_attributes.empty())
+		function_attributes += "]]\n";
+
+	return function_attributes;
 }

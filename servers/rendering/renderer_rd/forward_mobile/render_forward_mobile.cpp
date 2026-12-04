@@ -842,15 +842,28 @@ void RenderForwardMobile::_pre_opaque_render(RenderDataRD *p_render_data) {
 	if (render_shadows) {
 		RENDER_TIMESTAMP("Render Shadows");
 
+		// When force-DP mode is active (WebGPU), pre-clear the positional shadow
+		// atlas once so individual passes use LOAD (not CLEAR). This enables
+		// merging all same-framebuffer passes into a single render pass encoder,
+		// eliminating per-pass IPC overhead.
+		bool merge_positional_shadows = light_storage->is_force_omni_dual_paraboloid();
+		if (merge_positional_shadows && p_render_data->shadows.size() && p_render_data->shadow_atlas.is_valid()) {
+			RID atlas_fb = light_storage->shadow_atlas_get_fb(p_render_data->shadow_atlas);
+			if (atlas_fb.is_valid()) {
+				RD::get_singleton()->draw_list_begin(atlas_fb, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f);
+				RD::get_singleton()->draw_list_end();
+			}
+		}
+
 		_render_shadow_begin();
 
 		//render directional shadows
 		for (uint32_t i = 0; i < p_render_data->directional_shadows.size(); i++) {
 			_render_shadow_pass(p_render_data->render_shadows[p_render_data->directional_shadows[i]].light, p_render_data->shadow_atlas, p_render_data->render_shadows[p_render_data->directional_shadows[i]].pass, p_render_data->render_shadows[p_render_data->directional_shadows[i]].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == p_render_data->directional_shadows.size() - 1, false, p_render_data->render_info, p_render_data->scene_data->cam_transform);
 		}
-		//render positional shadows
+		//render positional shadows (clear_region=false when atlas is pre-cleared)
 		for (uint32_t i = 0; i < p_render_data->shadows.size(); i++) {
-			_render_shadow_pass(p_render_data->render_shadows[p_render_data->shadows[i]].light, p_render_data->shadow_atlas, p_render_data->render_shadows[p_render_data->shadows[i]].pass, p_render_data->render_shadows[p_render_data->shadows[i]].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, i == 0, i == p_render_data->shadows.size() - 1, true, p_render_data->render_info, p_render_data->scene_data->cam_transform);
+			_render_shadow_pass(p_render_data->render_shadows[p_render_data->shadows[i]].light, p_render_data->shadow_atlas, p_render_data->render_shadows[p_render_data->shadows[i]].pass, p_render_data->render_shadows[p_render_data->shadows[i]].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, i == 0, i == p_render_data->shadows.size() - 1, !merge_positional_shadows, p_render_data->render_info, p_render_data->scene_data->cam_transform);
 		}
 
 		_render_shadow_process();
@@ -875,6 +888,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		rb_data = rb->get_custom_data(RB_SCOPE_MOBILE);
 	}
 	bool is_reflection_probe = p_render_data->reflection_probe.is_valid();
+	// Without ubershaders a surface whose pipeline is still compiling appears a few frames late
+	// instead of stalling the frame. A reflection probe that skipped one is rendered again.
+	const bool skip_unready_pipelines = disable_ubershaders;
 	bool is_multiview = rb->get_view_count() > 1;
 
 	RENDER_TIMESTAMP("Prepare 3D Scene");
@@ -915,6 +931,11 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	bool using_subpass_post_process = true; // If true: we can do our post processing in a subpass
 	RendererRD::MaterialStorage::Samplers samplers;
 	bool hdr_render_target = false;
+
+#ifdef WEB_ENABLED
+	// WebGPU does not support subpasses or input attachments.
+	using_subpass_post_process = false;
+#endif
 
 	RSE::ViewportMSAA msaa = rb->get_msaa_3d();
 	bool use_msaa = msaa != RSE::VIEWPORT_MSAA_DISABLED;
@@ -1250,6 +1271,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 				RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, nullptr, is_multiview, RID(), samplers);
 				RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_MOTION_VECTORS, rp_uniform_set, base_specialization);
+				render_list_params.skip_unready_pipelines = skip_unready_pipelines;
 				_render_list_with_draw_list(&render_list_params, mv_fb, RD::DRAW_CLEAR_ALL, mv_pass_clear);
 
 				RD::get_singleton()->draw_command_end_label();
@@ -1311,6 +1333,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 		if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
 			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
+			render_list_params.skip_unready_pipelines = skip_unready_pipelines;
 			render_list_params.framebuffer_format = fb_format;
 			render_list_params.subpass = RD::get_singleton()->draw_list_get_current_pass(); // Should now always be 0.
 
@@ -1338,6 +1361,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 
 				RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
+				render_list_params.skip_unready_pipelines = skip_unready_pipelines;
 				render_list_params.framebuffer_format = fb_format;
 				render_list_params.subpass = RD::get_singleton()->draw_list_get_current_pass(); // Should now always be 0.
 
@@ -1407,6 +1431,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				//_setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);
 
 				RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
+				render_list_params.skip_unready_pipelines = skip_unready_pipelines;
 				render_list_params.framebuffer_format = fb_format;
 				render_list_params.subpass = RD::get_singleton()->draw_list_get_current_pass(); // Should now always be 0.
 
@@ -1713,7 +1738,7 @@ void RenderForwardMobile::_render_shadow_append(RID p_framebuffer, const PagedAr
 void RenderForwardMobile::_render_shadow_process() {
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	if (scene_state.instance_buffer[RENDER_LIST_SECONDARY].get_size(0u) > 0u) {
-		rd->buffer_flush(scene_state.instance_buffer[RENDER_LIST_SECONDARY]._get(0u));
+		rd->buffer_flush(scene_state.instance_buffer[RENDER_LIST_SECONDARY]._get(0u), scene_state.used_instances[RENDER_LIST_SECONDARY] * sizeof(SceneState::InstanceData));
 	}
 
 	//render shadows one after the other, so this can be done un-barriered and the driver can optimize (as well as allow us to run compute at the same time)
@@ -1730,9 +1755,48 @@ void RenderForwardMobile::_render_shadow_process() {
 void RenderForwardMobile::_render_shadow_end() {
 	RD::get_singleton()->draw_command_begin_label("Shadow Render");
 
-	for (SceneState::ShadowPass &shadow_pass : scene_state.shadow_passes) {
-		RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, shadow_pass.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from);
-		_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
+	// Merge consecutive shadow passes that share the same framebuffer into a
+	// single render pass with viewport/scissor changes. This eliminates N-1
+	// render pass encoder begin/end cycles per framebuffer group, which is
+	// critical for WebGPU where each encoder cycle crosses the WASM→JS IPC.
+	uint32_t i = 0;
+	while (i < scene_state.shadow_passes.size()) {
+		SceneState::ShadowPass &first_pass = scene_state.shadow_passes[i];
+
+		// Find how many consecutive passes share this framebuffer and don't need clearing.
+		uint32_t batch_end = i + 1;
+		if (!first_pass.clear_depth) {
+			while (batch_end < scene_state.shadow_passes.size() &&
+					scene_state.shadow_passes[batch_end].framebuffer == first_pass.framebuffer &&
+					!scene_state.shadow_passes[batch_end].clear_depth) {
+				batch_end++;
+			}
+		}
+
+		if (batch_end - i > 1) {
+			// Merged path: one render pass, multiple viewport-scoped draws.
+			RD::FramebufferFormatID fb_format = RD::get_singleton()->framebuffer_get_format(first_pass.framebuffer);
+			RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(first_pass.framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, Rect2());
+
+			for (uint32_t j = i; j < batch_end; j++) {
+				SceneState::ShadowPass &shadow_pass = scene_state.shadow_passes[j];
+				RD::get_singleton()->draw_list_set_viewport(draw_list, shadow_pass.rect);
+				RD::get_singleton()->draw_list_enable_scissor(draw_list, Rect2(Vector2(), shadow_pass.rect.size));
+
+				RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, shadow_pass.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from);
+				render_list_parameters.framebuffer_format = fb_format;
+				_render_list(draw_list, fb_format, &render_list_parameters, 0, render_list_parameters.element_count);
+			}
+
+			RD::get_singleton()->draw_list_end();
+		} else {
+			// Single pass (or pass that needs clearing): use original path.
+			SceneState::ShadowPass &shadow_pass = scene_state.shadow_passes[i];
+			RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, shadow_pass.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from);
+			_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
+		}
+
+		i = batch_end;
 	}
 
 	RD::get_singleton()->draw_command_end_label();
@@ -2207,8 +2271,10 @@ void RenderForwardMobile::_fill_instance_data(RenderListType p_render_list, uint
 		element_info.value = uint32_t(surface->sort.sort_key1 & 0x3FF);
 	}
 
+	scene_state.used_instances[p_render_list] = p_offset == 0u ? element_total : MAX(scene_state.used_instances[p_render_list], p_offset + element_total);
+
 	if (p_update_buffer && element_total > 0u) {
-		RenderingDevice::get_singleton()->buffer_flush(scene_state.instance_buffer[p_render_list]._get(0u));
+		RenderingDevice::get_singleton()->buffer_flush(scene_state.instance_buffer[p_render_list]._get(0u), scene_state.used_instances[p_render_list] * sizeof(SceneState::InstanceData));
 	}
 }
 
@@ -2649,6 +2715,9 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, pipeline_key.ubershader == (ubershader_iterations - 1), pipeline_source);
 
 				if (pipeline_rd.is_valid()) {
+					if (p_params->skip_unready_pipelines && !RD::get_singleton()->render_pipeline_is_ready(pipeline_rd)) {
+						break;
+					}
 					pipeline_valid = true;
 					prev_shader = shader;
 					prev_pipeline_hash = pipeline_hash;
@@ -3631,6 +3700,14 @@ RenderForwardMobile::RenderForwardMobile() {
 	bool force_vertex_shading = GLOBAL_GET("rendering/shading/overrides/force_vertex_shading");
 	if (force_vertex_shading) {
 		defines += "\n#define USE_VERTEX_LIGHTING\n";
+	}
+
+	// Area lights take 3 of the fragment stage's sampled textures. Where a stage
+	// has only 16 (WebGPU's default limit), leave them out to keep room for the
+	// material's textures.
+	if (RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) <= 16) {
+		defines += "\n#define AREA_LIGHTS_DISABLED\n";
+		print_verbose("Mobile renderer: 16 or fewer textures per shader stage; area lights are disabled.");
 	}
 
 	bool specular_occlusion = GLOBAL_GET("rendering/reflections/specular_occlusion/enabled");

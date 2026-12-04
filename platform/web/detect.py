@@ -80,8 +80,12 @@ def get_flags():
         "arch": "wasm32",
         "target": "template_debug",
         "builtin_pcre2_with_jit": False,
-        "rendering_device": False,
-        "supported": ["library"],
+        "opengl3": False,
+        "rendering_device": True,
+        "webgpu": True,
+        "forward_plus_renderer": False,
+        "forward_mobile_renderer": True,
+        "supported": ["library", "webgpu"],
         # Embree is heavy and requires too much memory (GH-70621).
         "module_raycast_enabled": False,
         # Use -Os to prioritize optimizing for reduced file size. This is
@@ -252,6 +256,18 @@ def configure(env: "SConsEnvironment"):
         # See https://emscripten.org/docs/tools_reference/settings_reference.html#gl-enable-get-proc-address
         env.Append(LINKFLAGS=["-sGL_ENABLE_GET_PROC_ADDRESS=0"])
 
+    if env["webgpu"]:
+        env.AppendUnique(CPPDEFINES=["WEBGPU_ENABLED", "RD_ENABLED"])
+        # Emscripten 4.0.10+ ships Dawn's WebGPU bindings as a port
+        # (-sUSE_WEBGPU was removed in 5.0). Headers need it at compile time,
+        # the JS glue at link time.
+        env.Append(CCFLAGS=["--use-port=emdawnwebgpu"])
+        env.Append(LINKFLAGS=["--use-port=emdawnwebgpu"])
+        # SPIRV-Cross reports errors by throwing; Emscripten's default
+        # exceptions runtime conflicts with -sSUPPORT_LONGJMP=wasm, so use the
+        # native Wasm EH proposal for the module that links it.
+        env.Append(LINKFLAGS=["-fwasm-exceptions"])
+
     if env["javascript_eval"]:
         env.Append(CPPDEFINES=["JAVASCRIPT_EVAL_ENABLED"])
 
@@ -306,6 +322,9 @@ def configure(env: "SConsEnvironment"):
     # when using WebAssembly (in comparison to asm.js) and works well for
     # us since we don't know requirements at compile-time.
     env.Append(LINKFLAGS=["-sALLOW_MEMORY_GROWTH=1"])
+    # WebGPU drivers allocate indirectly (WGSL translation, staging buffers);
+    # returning NULL beats aborting the whole module on a failed malloc.
+    env.Append(LINKFLAGS=["-sABORTING_MALLOC=0"])
 
     # Do not call main immediately when the support code is ready.
     env.Append(LINKFLAGS=["-sINVOKE_RUN=0"])

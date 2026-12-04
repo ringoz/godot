@@ -88,6 +88,9 @@ def get_flags():
         "arch": detect_arch(),
         "use_volk": False,
         "metal": True,
+        # The Metal backend is the only RenderingDevice driver we ship on macOS
+        # (no MoltenVK dependency).
+        "vulkan": False,
         "supported": ["library", "metal", "mono"],
     }
 
