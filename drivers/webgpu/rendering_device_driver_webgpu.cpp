@@ -3736,13 +3736,68 @@ bool RenderingDeviceDriverWebGPU::_shader_ensure_built(WGShader *p_shader) {
 // Moves the push constant ring's declaration from group 3 to p_group (one
 // digit, see _shader_build) in a WGSL string, in place.
 static void _move_push_constant_group(char *p_wgsl, uint32_t p_group) {
-	static const char decl[] = "@group(3u) @binding(120u)"; // PUSH_CONSTANT_RING_BINDING
+	static const char decl[] = "@group(3) @binding(120)"; // PUSH_CONSTANT_RING_BINDING; SPIRV-Cross emits no `u` suffix.
 	if (p_wgsl == nullptr || p_group == 3 || p_group > 9) {
 		return;
 	}
 	for (char *q = strstr(p_wgsl, decl); q != nullptr; q = strstr(q + 1, decl)) {
 		q[7] = char('0' + p_group);
 	}
+}
+
+// WebKit's Metal backend lowers an R=3 matrix (`matCx3f`) in a buffer to
+// `PackedMatrix`, whose columns are `PackedVec3`. It then cannot pass those
+// columns to the matrix constructor and does not support `.xyz` on them, so
+// `mat3x3f(m[i], m[j], m[k])` fails to compile. Rebuild each indexed column
+// component-wise: identical semantics, valid Metal, harmless elsewhere.
+static void _unpack_packed_mat3_columns(char *&p_wgsl) {
+	if (p_wgsl == nullptr) {
+		return;
+	}
+	static const char *const types[] = { "mat2x3f", "mat3x3f", "mat4x3f" };
+	String code(p_wgsl);
+	bool changed = false;
+	for (const char *type : types) {
+		const String head = String(type) + "(";
+		int64_t at = 0;
+		while ((at = code.find(head, at)) >= 0) {
+			const int64_t close = code.find(")", at);
+			if (close < 0) {
+				break;
+			}
+			Vector<String> args = code.substr(at + head.length(), close - at - head.length()).split(",");
+			bool columns = args.size() >= 2;
+			for (String &arg : args) {
+				arg = arg.strip_edges();
+				if (!arg.ends_with("]") || arg.find("[") <= 0) {
+					columns = false;
+					break;
+				}
+			}
+			if (!columns) {
+				at += head.length();
+				continue;
+			}
+			String fixed = head;
+			for (int i = 0; i < (int)args.size(); i++) {
+				if (i > 0) {
+					fixed += ", ";
+				}
+				fixed += "vec3f(" + args[i] + ".x, " + args[i] + ".y, " + args[i] + ".z)";
+			}
+			fixed += ")";
+			code = code.substr(0, at) + fixed + code.substr(close + 1);
+			at += fixed.length();
+			changed = true;
+		}
+	}
+	if (!changed) {
+		return;
+	}
+	free(p_wgsl);
+	const CharString utf8 = code.utf8();
+	p_wgsl = (char *)malloc(utf8.length() + 1);
+	memcpy(p_wgsl, utf8.get_data(), utf8.length() + 1);
 }
 
 bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) {
@@ -3963,6 +4018,7 @@ bool RenderingDeviceDriverWebGPU::_shader_build(WGShader *shader, const Ref<Rend
 		}
 
 		_move_push_constant_group(wgsl_str, shader->push_constant_bind_group);
+		_unpack_packed_mat3_columns(wgsl_str);
 		if (s.shader_stage == RDD::SHADER_STAGE_VERTEX || s.shader_stage == RDD::SHADER_STAGE_FRAGMENT) {
 			_demote_render_storage(wgsl_str, s.shader_stage == RDD::SHADER_STAGE_FRAGMENT, shader->fragment_only_storage);
 		}
@@ -8553,6 +8609,7 @@ WGPUShaderModule RenderingDeviceDriverWebGPU::_create_module_with_spec_constants
 	}
 
 	_move_push_constant_group(wgsl_str, p_shader->push_constant_bind_group);
+	_unpack_packed_mat3_columns(wgsl_str);
 	if (p_stage == SHADER_STAGE_VERTEX || p_stage == SHADER_STAGE_FRAGMENT) {
 		_demote_render_storage(wgsl_str, p_stage == SHADER_STAGE_FRAGMENT, p_shader->fragment_only_storage);
 	}
