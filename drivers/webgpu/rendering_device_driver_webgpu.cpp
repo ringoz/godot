@@ -61,7 +61,7 @@ extern "C" int godot_js_webgpu_has_feature(WGPUDevice p_device, const char *p_na
 extern "C" void godot_js_webgpu_next_view_swizzle(const char *p_code); // Same, consumed by the next createView.
 extern "C" void godot_js_webgpu_on_device_lost(WGPUDevice p_device, void (*p_callback)(void *), void *p_userdata); // Same, calls back at most once.
 
-static void _work_done_callback(WGPUQueueWorkDoneStatus p_status, void *p_userdata1, void *p_userdata2) {
+static void _work_done_callback(WGPUQueueWorkDoneStatus p_status, WGPUStringView, void *p_userdata1, void *p_userdata2) {
 	RenderingDeviceDriverWebGPU::_on_work_done(p_status, static_cast<RenderingDeviceDriverWebGPU::WorkDoneContext *>(p_userdata1));
 }
 
